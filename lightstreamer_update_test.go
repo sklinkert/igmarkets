@@ -122,6 +122,11 @@ func TestLightStreamer_AllStreams(t *testing.T) {
 	checkStream(t, session, "CHART:E:TICK", "1.5",
 		func(ctx context.Context) (<-chan ChartTick, error) { return ls.SubscribeChartTicks(ctx, 1, "E") },
 		ls.UnsubscribeChartTicks, func(u ChartTick) bool { return u.Epic == "E" && u.Bid == 1.5 && u.RawUpdate == "1.5" })
+	checkStream(t, session, "PRICE:ACC:E", "1.5|1.6",
+		func(ctx context.Context) (<-chan PriceTick, error) { return ls.SubscribePrices(ctx, 1, "E") },
+		ls.UnsubscribePrices, func(u PriceTick) bool {
+			return u.Epic == "E" && u.Bid == 1.5 && u.Ask == 1.6 && u.RawUpdate == "1.5|1.6" && !u.RecvTime.IsZero()
+		})
 	checkStream(t, session, "CHART:E:1MINUTE", "|7",
 		func(ctx context.Context) (<-chan ChartCandle, error) {
 			return ls.SubscribeChartCandles(ctx, 1, "1MINUTE", "E")
@@ -407,4 +412,52 @@ func TestLastPriceTime_Caching(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestParseUpdate_PriceTick(t *testing.T) {
+	tick := PriceTick{Epic: "E"}
+	parse := func(update string) {
+		t.Helper()
+		if err := parseUpdate(nil, update, "Epic", reflect.ValueOf(&tick)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	parse("1.5|1.6|100|200|BQ|AQ|1.4|1.9|1.1|0.1|7.1|1700000000123|1|DEAL         ")
+	want := PriceTick{Epic: "E", Time: time.UnixMilli(1700000000123), Delayed: true, Bid: 1.5, Ask: 1.6, BidSize: 100, AskSize: 200,
+		BidQuoteID: "BQ", AskQuoteID: "AQ", MidOpen: 1.4, High: 1.9, Low: 1.1, Change: 0.1, ChangePercent: 7.1, DealingFlag: DealingFlagDeal}
+	if tick != want {
+		t.Errorf("got  %+v\nwant %+v", tick, want)
+	}
+
+	parse("#|1.7|^2|#|^8|SUSPEND      ")
+	want.Ask, want.BidQuoteID, want.DealingFlag = 1.7, "", DealingFlagSuspend
+	if tick != want {
+		t.Errorf("after partial update:\ngot  %+v\nwant %+v", tick, want)
+	}
+}
+
+func TestLightStreamer_PricesSurviveReconnect(t *testing.T) {
+	srv := newFakeServer(t)
+	ls, session := connect(t, srv)
+	var prices <-chan PriceTick
+	within(t, "subscribe", func() (err error) {
+		prices, err = ls.SubscribePrices(t.Context(), 1, "A", "B")
+		return err
+	})
+	_ = session.conn.Close()
+	session = receive(t, srv.sessions, "reconnect")
+
+	const group = "PRICE:ACC:A PRICE:ACC:B"
+	for deadline := time.Now().Add(testTimeout); session.subID(group) == ""; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("prices not subscribed again")
+		}
+	}
+	session.send("U," + session.subID(group) + ",2,3")
+	if got := receive(t, prices, "price"); got.Epic != "B" || got.Bid != 3 {
+		t.Errorf("got %+v", got)
+	}
+	within(t, "close", ls.Close)
+	waitClosed(t, prices, "prices")
 }

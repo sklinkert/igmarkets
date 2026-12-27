@@ -11,6 +11,7 @@ Reference: https://labs.ig.com/rest-trading-api-reference
 ### Lightstreamer
 
 - Create session, add subscription(control), bind session
+- Prices (`SubscribePrices`), chart ticks and candles, trade updates
 
 ### Account
 

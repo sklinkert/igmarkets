@@ -38,7 +38,9 @@ type LightStreamerConnection struct {
 	closeSocket              func()
 	done                     chan struct{}
 	mu                       sync.Mutex // guards the subscription lists and the reply state of their entries
+	accountID                string     // account of the current session
 	marketSubscriptions      []*subscription[MarketTick]
+	priceSubscriptions       []*subscription[PriceTick]
 	chartTickSubscriptions   []*subscription[ChartTick]
 	chartCandleSubscriptions []*subscription[ChartCandle]
 	tradeSubscriptions       []*subscription[TradeUpdate]
@@ -52,7 +54,7 @@ type priceTimeLookup struct {
 	expires time.Time
 }
 
-type subscription[T MarketTick | ChartTick | ChartCandle | TradeUpdate] struct {
+type subscription[T streamUpdate] struct {
 	channel         chan T
 	subscriptionId  string
 	requestID       string
@@ -66,9 +68,47 @@ type subscription[T MarketTick | ChartTick | ChartCandle | TradeUpdate] struct {
 	stopped         chan struct{}
 }
 
-type unsubscription[T MarketTick | ChartTick | ChartCandle | TradeUpdate] struct {
+type unsubscription[T streamUpdate] struct {
 	channel <-chan T
 	errChan chan error
+}
+
+type streamUpdate interface {
+	MarketTick | PriceTick | ChartTick | ChartCandle | TradeUpdate
+}
+
+// Values of PriceTick.DealingFlag
+const (
+	DealingFlagClosed        = "CLOSED"
+	DealingFlagCall          = "CALL"
+	DealingFlagDeal          = "DEAL"
+	DealingFlagEdit          = "EDIT"
+	DealingFlagClosingsOnly  = "CLOSINGSONLY"
+	DealingFlagDealNoEdit    = "DEALNOEDIT"
+	DealingFlagAuction       = "AUCTION"
+	DealingFlagAuctionNoEdit = "AUCTIONNOEDIT"
+	DealingFlagSuspend       = "SUSPEND"
+)
+
+// PriceTick holds the best bid and ask. Deeper levels of the price ladder are not included.
+type PriceTick struct {
+	Epic          string
+	RecvTime      time.Time
+	RawUpdate     string    // The raw payload from the lightstreamer API
+	Time          time.Time `lightstreamer:"TIMESTAMP,timeFromEpochMilliseconds"`
+	Delayed       bool      `lightstreamer:"DELAY,boolFromInt"`
+	Bid           float64   `lightstreamer:"BIDPRICE1"`
+	Ask           float64   `lightstreamer:"ASKPRICE1"`
+	BidSize       float64   `lightstreamer:"BIDSIZE1"` // 0 if IG provides no sizes for the instrument
+	AskSize       float64   `lightstreamer:"ASKSIZE1"` // 0 if IG provides no sizes for the instrument
+	BidQuoteID    string    `lightstreamer:"BIDQUOTEID,string"`
+	AskQuoteID    string    `lightstreamer:"ASKQUOTEID,string"`
+	High          float64   `lightstreamer:"HIGH"`
+	Low           float64   `lightstreamer:"LOW"`
+	MidOpen       float64   `lightstreamer:"MID_OPEN"`
+	Change        float64   `lightstreamer:"NET_CHG"`
+	ChangePercent float64   `lightstreamer:"NET_CHG_PCT"`
+	DealingFlag   string    `lightstreamer:"DLG_FLAG,string"`
 }
 
 type MarketTick struct {
@@ -204,6 +244,8 @@ const chartTickFields = "BID OFR DAY_NET_CHG_MID DAY_PERC_CHG_MID LTP LTV TTV UT
 
 const marketTickFields = "BID OFFER CHANGE CHANGE_PCT UPDATE_TIME MARKET_DELAY MID_OPEN HIGH LOW MARKET_STATE"
 
+const priceFields = "BIDPRICE1 ASKPRICE1 BIDSIZE1 ASKSIZE1 BIDQUOTEID ASKQUOTEID MID_OPEN HIGH LOW NET_CHG NET_CHG_PCT TIMESTAMP DELAY DLG_FLAG"
+
 const tradeFields = "CONFIRMS OPU WOU"
 
 const chartCandleFields = "UTM LTV TTV DAY_OPEN_MID DAY_NET_CHG_MID DAY_PERC_CHG_MID DAY_HIGH DAY_LOW OFR_OPEN OFR_HIGH OFR_LOW OFR_CLOSE BID_OPEN BID_HIGH BID_LOW BID_CLOSE LTP_OPEN LTP_HIGH LTP_LOW LTP_CLOSE CONS_END CONS_TICK_COUNT"
@@ -223,6 +265,10 @@ var typeMaps = [...]typeMap{
 	{
 		typ:    reflect.TypeOf(MarketTick{}),
 		fields: marketTickFields,
+	},
+	{
+		typ:    reflect.TypeOf(PriceTick{}),
+		fields: priceFields,
 	},
 	{
 		typ:    reflect.TypeOf(TradeUpdate{}),
@@ -289,6 +335,9 @@ func init() {
 			wou := &TradeUpdateWOU{}
 			err := json.Unmarshal([]byte(s), wou)
 			return reflect.ValueOf(wou), err
+		},
+		"string": func(ls *LightStreamerConnection, epic, s string) (reflect.Value, error) {
+			return reflect.ValueOf(strings.TrimSpace(s)), nil
 		},
 		"boolFromInt": func(ls *LightStreamerConnection, epic, s string) (reflect.Value, error) {
 			val, err := strconv.ParseInt(s, 10, 64)
@@ -467,6 +516,7 @@ func (ls *LightStreamerConnection) connect() (err error) {
 		return err
 	}
 
+	ls.accountID = sessionVersion2.CurrentAccountId
 	err = ls.createSession(sessionVersion2)
 	if err != nil {
 		return err
@@ -602,6 +652,8 @@ func (ls *LightStreamerConnection) writeLoop(stop <-chan struct{}) error {
 			switch subReq := subReqI.(type) {
 			case subscription[MarketTick]:
 				err = addSubscription(ls, &ls.marketSubscriptions, &subReq)
+			case subscription[PriceTick]:
+				err = addSubscription(ls, &ls.priceSubscriptions, &subReq)
 			case subscription[ChartTick]:
 				err = addSubscription(ls, &ls.chartTickSubscriptions, &subReq)
 			case subscription[TradeUpdate]:
@@ -610,6 +662,8 @@ func (ls *LightStreamerConnection) writeLoop(stop <-chan struct{}) error {
 				err = addSubscription(ls, &ls.chartCandleSubscriptions, &subReq)
 			case unsubscription[MarketTick]:
 				err = sendUnsubscribeRequest(ls, subReq, &ls.marketSubscriptions)
+			case unsubscription[PriceTick]:
+				err = sendUnsubscribeRequest(ls, subReq, &ls.priceSubscriptions)
 			case unsubscription[ChartTick]:
 				err = sendUnsubscribeRequest(ls, subReq, &ls.chartTickSubscriptions)
 			case unsubscription[TradeUpdate]:
@@ -681,97 +735,46 @@ func (ls *LightStreamerConnection) handleUpdate(args []string) {
 		return
 	}
 	itemIdIndex--
-	for _, sub := range snapshot(ls, &ls.marketSubscriptions) {
-		if sub.subscriptionId == subID {
-			if itemIdIndex < 0 || itemIdIndex >= len(sub.items) {
-				slog.Error("epic index out of range", "index", itemIdIndex)
-				return
-			}
-			epic := sub.items[itemIdIndex]
-			lastState := sub.lastStateByItem[epic]
-			marketTick := lastState
-			marketTick.Epic = epic
-			marketTick.RecvTime = time.Now()
-			marketTick.RawUpdate = args[3]
-			err = parseUpdate(ls, args[3], "Epic", reflect.ValueOf(&marketTick))
-			if err != nil {
-				slog.Error("failed to parse update", "update", args[3], "error", err)
-				return
-			}
-			deliver(sub, marketTick)
-			sub.lastStateByItem[epic] = marketTick
-			return
-		}
-	}
 
-	for _, sub := range snapshot(ls, &ls.chartTickSubscriptions) {
-		if sub.subscriptionId == subID {
-			if itemIdIndex < 0 || itemIdIndex >= len(sub.items) {
-				slog.Error("epic index out of range", "index", itemIdIndex)
-				return
-			}
-			epic := sub.items[itemIdIndex]
-			lastState := sub.lastStateByItem[epic]
-			chartTick := lastState
-			chartTick.Epic = epic
-			chartTick.RecvTime = time.Now()
-			chartTick.RawUpdate = args[3]
-			err = parseUpdate(ls, args[3], "Epic", reflect.ValueOf(&chartTick))
-			if err != nil {
-				slog.Error("failed to parse update", "update", args[3], "error", err)
-				return
-			}
-			deliver(sub, chartTick)
-			sub.lastStateByItem[epic] = chartTick
-			return
-		}
-	}
+	now, raw := time.Now(), args[3]
+	handleItemUpdate(ls, &ls.marketSubscriptions, subID, itemIdIndex, raw, "Epic", func(_ *subscription[MarketTick], epic string, u *MarketTick) {
+		u.Epic, u.RecvTime, u.RawUpdate = epic, now, raw
+	})
+	handleItemUpdate(ls, &ls.priceSubscriptions, subID, itemIdIndex, raw, "Epic", func(_ *subscription[PriceTick], epic string, u *PriceTick) {
+		u.Epic, u.RecvTime, u.RawUpdate = epic, now, raw
+	})
+	handleItemUpdate(ls, &ls.chartTickSubscriptions, subID, itemIdIndex, raw, "Epic", func(_ *subscription[ChartTick], epic string, u *ChartTick) {
+		u.Epic, u.RecvTime, u.RawUpdate = epic, now, raw
+	})
+	handleItemUpdate(ls, &ls.chartCandleSubscriptions, subID, itemIdIndex, raw, "Epic", func(sub *subscription[ChartCandle], epic string, u *ChartCandle) {
+		u.Epic, u.RecvTime, u.RawUpdate, u.Scale = epic, now, raw, sub.scale
+	})
+	handleItemUpdate(ls, &ls.tradeSubscriptions, subID, itemIdIndex, raw, "AccountID", func(_ *subscription[TradeUpdate], accountID string, u *TradeUpdate) {
+		u.AccountID, u.RecvTime, u.RawUpdate = accountID, now, raw
+	})
+}
 
-	for _, sub := range snapshot(ls, &ls.chartCandleSubscriptions) {
-		if sub.subscriptionId == subID {
-			if itemIdIndex < 0 || itemIdIndex >= len(sub.items) {
-				slog.Error("epic index out of range", "index", itemIdIndex)
-				return
-			}
-			epic := sub.items[itemIdIndex]
-			lastState := sub.lastStateByItem[epic]
-			chartCandle := lastState
-			chartCandle.Epic = epic
-			chartCandle.RecvTime = time.Now()
-			chartCandle.RawUpdate = args[3]
-			chartCandle.Scale = sub.scale
-			err = parseUpdate(ls, args[3], "Epic", reflect.ValueOf(&chartCandle))
-			if err != nil {
-				slog.Error("failed to parse update", "update", args[3], "error", err)
-				return
-			}
-			deliver(sub, chartCandle)
-			sub.lastStateByItem[epic] = chartCandle
+// handleItemUpdate applies raw to the last state of the item and delivers the result, if subs contains subID.
+func handleItemUpdate[T streamUpdate](ls *LightStreamerConnection, subs *[]*subscription[T], subID string, itemIndex int, raw, itemIDField string,
+	setMetadata func(sub *subscription[T], item string, update *T)) {
+	for _, sub := range snapshot(ls, subs) {
+		if sub.subscriptionId != subID {
+			continue
+		}
+		if itemIndex < 0 || itemIndex >= len(sub.items) {
+			slog.Error("item index out of range", "index", itemIndex, "items", sub.items)
 			return
 		}
-	}
-
-	for _, sub := range snapshot(ls, &ls.tradeSubscriptions) {
-		if sub.subscriptionId == subID {
-			if itemIdIndex < 0 || itemIdIndex >= len(sub.items) {
-				slog.Error("account ID index out of range", "index", itemIdIndex)
-				return
-			}
-			accountID := sub.items[itemIdIndex]
-			lastState := sub.lastStateByItem[accountID]
-			tradeUpdate := lastState
-			tradeUpdate.AccountID = accountID
-			tradeUpdate.RecvTime = time.Now()
-			tradeUpdate.RawUpdate = args[3]
-			err = parseUpdate(ls, args[3], "AccountID", reflect.ValueOf(&tradeUpdate))
-			if err != nil {
-				slog.Error("failed to parse update", "update", args[3], "error", err)
-				return
-			}
-			deliver(sub, tradeUpdate)
-			sub.lastStateByItem[accountID] = tradeUpdate
+		item := sub.items[itemIndex]
+		update := sub.lastStateByItem[item]
+		setMetadata(sub, item, &update)
+		if err := parseUpdate(ls, raw, itemIDField, reflect.ValueOf(&update)); err != nil {
+			slog.Error("failed to parse update", "update", raw, "error", err)
 			return
 		}
+		deliver(sub, update)
+		sub.lastStateByItem[item] = update
+		return
 	}
 }
 
@@ -828,8 +831,9 @@ func parseUpdate(ls *LightStreamerConnection, update string, itemIDField string,
 		case "":
 			// unchanged
 		case "#", "$":
-			// Null or empty. Prices keep their last value, a sudden 0 could trigger trades. But an old trade event must not be delivered again.
-			if target := output.Field(structFields[i+offset]); target.Kind() == reflect.Pointer {
+			// Null or empty. Numbers keep their last value, a sudden price of 0 could trigger trades.
+			// But old trade events must not be delivered again, and old quote IDs must not be used.
+			if target := output.Field(structFields[i+offset]); target.Kind() == reflect.Pointer || target.Kind() == reflect.String {
 				target.SetZero()
 			}
 		default:
@@ -861,12 +865,13 @@ func (ls *LightStreamerConnection) handleReqErr(args []string) {
 		return
 	}
 	handleReqErr(ls, args, &ls.marketSubscriptions)
+	handleReqErr(ls, args, &ls.priceSubscriptions)
 	handleReqErr(ls, args, &ls.chartTickSubscriptions)
 	handleReqErr(ls, args, &ls.tradeSubscriptions)
 	handleReqErr(ls, args, &ls.chartCandleSubscriptions)
 }
 
-func handleReqErr[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightStreamerConnection, args []string, subs *[]*subscription[T]) {
+func handleReqErr[T streamUpdate](ls *LightStreamerConnection, args []string, subs *[]*subscription[T]) {
 	ls.mu.Lock()
 	defer ls.mu.Unlock()
 	for _, sub := range *subs {
@@ -882,7 +887,7 @@ func handleReqErr[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *Ligh
 	}
 }
 
-func sendUnsubscribeRequest[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightStreamerConnection, unSubReq unsubscription[T], subs *[]*subscription[T]) error {
+func sendUnsubscribeRequest[T streamUpdate](ls *LightStreamerConnection, unSubReq unsubscription[T], subs *[]*subscription[T]) error {
 	ls.mu.Lock()
 	defer ls.mu.Unlock()
 	for _, sub := range *subs {
@@ -906,7 +911,7 @@ func sendUnsubscribeRequest[T MarketTick | ChartTick | ChartCandle | TradeUpdate
 	return nil
 }
 
-func addSubscription[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightStreamerConnection, subs *[]*subscription[T], sub *subscription[T]) error {
+func addSubscription[T streamUpdate](ls *LightStreamerConnection, subs *[]*subscription[T], sub *subscription[T]) error {
 	ls.mu.Lock()
 	defer ls.mu.Unlock()
 	*subs = append(*subs, sub)
@@ -918,11 +923,14 @@ func addSubscription[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *L
 	return sendSubscribeRequest(ls, sub)
 }
 
-func sendSubscribeRequest[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightStreamerConnection, sub *subscription[T]) error {
-	var mode, itemFormat, schema string
+func sendSubscribeRequest[T streamUpdate](ls *LightStreamerConnection, sub *subscription[T]) error {
+	var mode, itemFormat, schema, dataAdapter string
 	switch any(sub).(type) {
 	case *subscription[MarketTick]:
 		mode, itemFormat, schema = "MERGE", "MARKET:%s", marketTickFields
+	case *subscription[PriceTick]:
+		mode, itemFormat, schema = "MERGE", "PRICE:"+ls.accountID+":%s", priceFields
+		dataAdapter = "Pricing"
 	case *subscription[ChartTick]:
 		mode, itemFormat, schema = "DISTINCT", "CHART:%s:TICK", chartTickFields
 	case *subscription[TradeUpdate]:
@@ -947,6 +955,9 @@ func sendSubscribeRequest[T MarketTick | ChartTick | ChartCandle | TradeUpdate](
 	ctrlVals.Set("LS_subId", sub.subscriptionId)
 	ctrlVals.Set("LS_group", strings.Join(items, " "))
 	ctrlVals.Set("LS_schema", schema)
+	if dataAdapter != "" {
+		ctrlVals.Set("LS_data_adapter", dataAdapter)
+	}
 	ctrlVals.Set("LS_reqId", sub.requestID)
 	return ls.wsConn.WriteMessage(websocket.TextMessage, []byte("control\r\n"+ctrlVals.Encode()))
 }
@@ -954,6 +965,7 @@ func sendSubscribeRequest[T MarketTick | ChartTick | ChartCandle | TradeUpdate](
 func (ls *LightStreamerConnection) resubscribeAll() error {
 	return errors.Join(
 		resubscribe(ls, &ls.marketSubscriptions),
+		resubscribe(ls, &ls.priceSubscriptions),
 		resubscribe(ls, &ls.chartTickSubscriptions),
 		resubscribe(ls, &ls.tradeSubscriptions),
 		resubscribe(ls, &ls.chartCandleSubscriptions),
@@ -962,7 +974,7 @@ func (ls *LightStreamerConnection) resubscribeAll() error {
 
 // resubscribe recreates subs on a new session, reusing their channels.
 // It reads from the socket itself, so the read loop must not be running.
-func resubscribe[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightStreamerConnection, subs *[]*subscription[T]) error {
+func resubscribe[T streamUpdate](ls *LightStreamerConnection, subs *[]*subscription[T]) error {
 	for _, sub := range snapshot(ls, subs) {
 		errChan := make(chan error, 1)
 		ls.mu.Lock()
@@ -989,13 +1001,14 @@ func resubscribe[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *Light
 
 func (ls *LightStreamerConnection) settlePendingRequests(err error) {
 	settlePending(ls, &ls.marketSubscriptions, err)
+	settlePending(ls, &ls.priceSubscriptions, err)
 	settlePending(ls, &ls.chartTickSubscriptions, err)
 	settlePending(ls, &ls.tradeSubscriptions, err)
 	settlePending(ls, &ls.chartCandleSubscriptions, err)
 }
 
 // settlePending answers requests that the lost session can no longer answer.
-func settlePending[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightStreamerConnection, subs *[]*subscription[T], err error) {
+func settlePending[T streamUpdate](ls *LightStreamerConnection, subs *[]*subscription[T], err error) {
 	ls.mu.Lock()
 	defer ls.mu.Unlock()
 	for _, sub := range *subs {
@@ -1012,12 +1025,13 @@ func settlePending[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *Lig
 
 func (ls *LightStreamerConnection) closeSubscriptions() {
 	closeAll(ls, &ls.marketSubscriptions)
+	closeAll(ls, &ls.priceSubscriptions)
 	closeAll(ls, &ls.chartTickSubscriptions)
 	closeAll(ls, &ls.tradeSubscriptions)
 	closeAll(ls, &ls.chartCandleSubscriptions)
 }
 
-func closeAll[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightStreamerConnection, subs *[]*subscription[T]) {
+func closeAll[T streamUpdate](ls *LightStreamerConnection, subs *[]*subscription[T]) {
 	ls.mu.Lock()
 	defer ls.mu.Unlock()
 	for _, sub := range *subs {
@@ -1034,18 +1048,18 @@ func (sub *subscription[T]) reply(err error) {
 }
 
 // removeSubscription ends delivery to sub. It copies the list so that snapshots stay valid.
-func removeSubscription[T MarketTick | ChartTick | ChartCandle | TradeUpdate](subs *[]*subscription[T], sub *subscription[T]) {
+func removeSubscription[T streamUpdate](subs *[]*subscription[T], sub *subscription[T]) {
 	*subs = slices.DeleteFunc(slices.Clone(*subs), func(s *subscription[T]) bool { return s == sub })
 	close(sub.stopped)
 }
 
-func snapshot[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightStreamerConnection, subs *[]*subscription[T]) []*subscription[T] {
+func snapshot[T streamUpdate](ls *LightStreamerConnection, subs *[]*subscription[T]) []*subscription[T] {
 	ls.mu.Lock()
 	defer ls.mu.Unlock()
 	return *subs
 }
 
-func deliver[T MarketTick | ChartTick | ChartCandle | TradeUpdate](sub *subscription[T], update T) {
+func deliver[T streamUpdate](sub *subscription[T], update T) {
 	select {
 	case sub.queue <- update:
 	case <-sub.stopped:
@@ -1054,7 +1068,7 @@ func deliver[T MarketTick | ChartTick | ChartCandle | TradeUpdate](sub *subscrip
 
 // forwardUpdates keeps a slow consumer from blocking the read loop and thereby all other subscriptions.
 // Prices drop the oldest update once limit is reached, a limit of 0 means nothing is dropped.
-func forwardUpdates[T MarketTick | ChartTick | ChartCandle | TradeUpdate](sub *subscription[T], limit int) {
+func forwardUpdates[T streamUpdate](sub *subscription[T], limit int) {
 	defer close(sub.channel)
 	var pending []T
 	dropping := false
@@ -1092,12 +1106,13 @@ func (ls *LightStreamerConnection) handleSubOk(args []string) {
 
 	subID := args[1]
 	handleSubOk(ls, subID, &ls.marketSubscriptions)
+	handleSubOk(ls, subID, &ls.priceSubscriptions)
 	handleSubOk(ls, subID, &ls.chartTickSubscriptions)
 	handleSubOk(ls, subID, &ls.tradeSubscriptions)
 	handleSubOk(ls, subID, &ls.chartCandleSubscriptions)
 }
 
-func handleSubOk[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightStreamerConnection, subID string, subs *[]*subscription[T]) {
+func handleSubOk[T streamUpdate](ls *LightStreamerConnection, subID string, subs *[]*subscription[T]) {
 	ls.mu.Lock()
 	defer ls.mu.Unlock()
 	for _, sub := range *subs {
@@ -1117,12 +1132,13 @@ func (ls *LightStreamerConnection) handleUnsubscribe(args []string) {
 
 	subID := args[1]
 	handleUnsubscribe(ls, subID, &ls.marketSubscriptions)
+	handleUnsubscribe(ls, subID, &ls.priceSubscriptions)
 	handleUnsubscribe(ls, subID, &ls.chartTickSubscriptions)
 	handleUnsubscribe(ls, subID, &ls.tradeSubscriptions)
 	handleUnsubscribe(ls, subID, &ls.chartCandleSubscriptions)
 }
 
-func handleUnsubscribe[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightStreamerConnection, subID string, subs *[]*subscription[T]) {
+func handleUnsubscribe[T streamUpdate](ls *LightStreamerConnection, subID string, subs *[]*subscription[T]) {
 	ls.mu.Lock()
 	defer ls.mu.Unlock()
 	for _, sub := range *subs {
@@ -1185,9 +1201,22 @@ func (ls *LightStreamerConnection) UnsubscribeChartTicks(tickChan <-chan ChartTi
 	return unsubscribe(ls, tickChan)
 }
 
+// SubscribePrices streams the best bid and ask from IG's PRICE subscription, for the account of the current session.
+// Which prices are available depends on the permissions of that account.
+func (ls *LightStreamerConnection) SubscribePrices(ctx context.Context, bufferSize int, epics ...string) (<-chan PriceTick, error) {
+	if ls.ctx.Err() != nil {
+		return nil, fmt.Errorf("cannot subscribe using a closed lightstreamer connection")
+	}
+	return subscribe(ls, ctx, makeNewSubscription[PriceTick](epics, bufferSize))
+}
+
+func (ls *LightStreamerConnection) UnsubscribePrices(tickChan <-chan PriceTick) error {
+	return unsubscribe(ls, tickChan)
+}
+
 // SubscribeMarkets streams prices from IG's MARKET subscription.
 //
-// Deprecated: IG announced that it switches MARKET off on 8 May 2026. SubscribeChartTicks also streams bid and ask prices.
+// Deprecated: IG announced that it switches MARKET off on 8 May 2026. Use SubscribePrices instead.
 func (ls *LightStreamerConnection) SubscribeMarkets(ctx context.Context, bufferSize int, epics ...string) (<-chan MarketTick, error) {
 	if ls.ctx.Err() != nil {
 		return nil, fmt.Errorf("cannot subscribe using a closed lightstreamer connection")
@@ -1214,7 +1243,7 @@ func (ls *LightStreamerConnection) UnsubscribeChartCandles(candleChan <-chan Cha
 	return unsubscribe(ls, candleChan)
 }
 
-func makeNewSubscription[T MarketTick | ChartTick | ChartCandle | TradeUpdate](items []string, bufferSize int) subscription[T] {
+func makeNewSubscription[T streamUpdate](items []string, bufferSize int) subscription[T] {
 	subReq := subscription[T]{
 		channel:         make(chan T, bufferSize),
 		items:           items,
@@ -1226,7 +1255,7 @@ func makeNewSubscription[T MarketTick | ChartTick | ChartCandle | TradeUpdate](i
 	return subReq
 }
 
-func subscribe[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightStreamerConnection, ctx context.Context, subReq subscription[T]) (<-chan T, error) {
+func subscribe[T streamUpdate](ls *LightStreamerConnection, ctx context.Context, subReq subscription[T]) (<-chan T, error) {
 	select {
 	case ls.subscriptionReqChan <- subReq:
 		select {
@@ -1249,7 +1278,7 @@ func subscribe[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightSt
 }
 
 // cancelSubscription removes a subscription whose caller gave up before the server confirmed it.
-func cancelSubscription[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightStreamerConnection, subReq subscription[T]) {
+func cancelSubscription[T streamUpdate](ls *LightStreamerConnection, subReq subscription[T]) {
 	select {
 	case err := <-subReq.errChan:
 		if err == nil {
@@ -1259,7 +1288,7 @@ func cancelSubscription[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls
 	}
 }
 
-func unsubscribe[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightStreamerConnection, tickChan <-chan T) error {
+func unsubscribe[T streamUpdate](ls *LightStreamerConnection, tickChan <-chan T) error {
 	if ls.ctx.Err() != nil {
 		return fmt.Errorf("cannot unsubscribe using a closed lightstreamer connection")
 	}
