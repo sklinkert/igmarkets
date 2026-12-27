@@ -8,6 +8,39 @@ import (
 	"net/http"
 )
 
+const (
+	DirectionBuy  = "BUY"
+	DirectionSell = "SELL"
+)
+
+// Order types for positions
+const (
+	OrderTypeLimit  = "LIMIT"
+	OrderTypeMarket = "MARKET"
+	OrderTypeQuote  = "QUOTE" // only available by agreement with IG
+)
+
+// Order types for working orders
+const (
+	WorkingOrderTypeLimit = "LIMIT"
+	WorkingOrderTypeStop  = "STOP"
+)
+
+const (
+	// Positions
+	TimeInForceExecuteAndEliminate = "EXECUTE_AND_ELIMINATE"
+	TimeInForceFillOrKill          = "FILL_OR_KILL"
+
+	// Working orders
+	TimeInForceGoodTillCancelled = "GOOD_TILL_CANCELLED"
+	TimeInForceGoodTillDate      = "GOOD_TILL_DATE"
+)
+
+const (
+	ExpiryNone           = "-"   // instruments without an expiry, e.g. cash CFDs
+	ExpiryDailyFundedBet = "DFB" // spread bets
+)
+
 // OTCPositionCloseRequest - request struct for closing positions
 type OTCPositionCloseRequest struct {
 	DealID      string  `json:"dealId,omitempty"`
