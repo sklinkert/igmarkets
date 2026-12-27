@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
-	"github.com/lfritz/env"
-	log "github.com/sirupsen/logrus"
+	"log/slog"
+	"os"
+
 	"github.com/sklinkert/igmarkets"
+	"github.com/sklinkert/igmarkets/examples/internal/env"
 )
 
 var conf struct {
@@ -17,46 +19,44 @@ var conf struct {
 }
 
 func main() {
-	var e = env.New()
-	e.OptionalList("EPICS", &conf.epics, ",", []string{"CS.D.EURUSD.MINI.IP", "CS.D.BITCOIN.CFD.IP"}, "Instruments to subscribe")
-	e.OptionalString("IG_API_URL", &conf.igAPIURL, igmarkets.DemoAPIURL, "IG API URL")
-	e.OptionalString("IG_IDENTIFIER", &conf.igIdentifier, "", "IG Identifier")
-	e.OptionalString("IG_API_KEY", &conf.igAPIKey, "", "IG API key")
-	e.OptionalString("IG_PASSWORD", &conf.igPassword, "", "IG password")
-	e.OptionalString("IG_ACCOUNT", &conf.igAccountID, "", "IG account ID")
-	if err := e.Load(); err != nil {
-		log.WithError(err).Fatal("env loading failed")
-	}
+	conf.epics = env.List("EPICS", []string{"CS.D.EURUSD.MINI.IP", "CS.D.BITCOIN.CFD.IP"})
+	conf.igAPIURL = env.String("IG_API_URL", igmarkets.DemoAPIURL)
+	conf.igIdentifier = env.String("IG_IDENTIFIER", "")
+	conf.igAPIKey = env.String("IG_API_KEY", "")
+	conf.igPassword = env.String("IG_PASSWORD", "")
+	conf.igAccountID = env.String("IG_ACCOUNT", "")
 
 	var ctx = context.Background()
 
 	for {
 		igHandle := igmarkets.New(conf.igAPIURL, conf.igAPIKey, conf.igAccountID, conf.igIdentifier, conf.igPassword)
 		if err := igHandle.Login(ctx); err != nil {
-			log.WithError(err).Error("new fialed")
-			return
+			slog.Error("login failed", "error", err)
+			os.Exit(1)
 		}
 
 		lsConn, err := igHandle.NewLightStreamerConnection(ctx)
 		if err != nil {
-			log.Fatal(err)
+			slog.Error("creating lightstreamer connection failed", "error", err)
+			os.Exit(1)
 		}
 
 		err = igHandle.Login(ctx)
 
 		if err != nil {
-			log.Fatal(err)
+			slog.Error("login failed", "error", err)
+			os.Exit(1)
 		}
 
 		tickChan, err := lsConn.SubscribeMarkets(ctx, 100, conf.epics...)
 		if err != nil {
-			log.WithError(err).Error("open stream fialed")
+			slog.Error("open stream failed", "error", err)
 		}
 
 		for tick := range tickChan {
-			log.Infof("tick: %+v", tick)
+			slog.Info("tick received", "tick", tick)
 		}
 
-		log.Infof("Server closed stream, restarting...")
+		slog.Info("server closed stream, restarting")
 	}
 }

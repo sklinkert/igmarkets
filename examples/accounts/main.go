@@ -3,9 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
-	"github.com/lfritz/env"
-	log "github.com/sirupsen/logrus"
 	"github.com/sklinkert/igmarkets"
+	"github.com/sklinkert/igmarkets/examples/internal/env"
 	"os"
 )
 
@@ -26,16 +25,12 @@ var conf struct {
 }
 
 func main() {
-	var e = env.New()
-	e.OptionalString("INSTRUMENT", &conf.instrument, "CS.D.EURUSD.MINI.IP", "instrument to trade")
-	e.OptionalString("IG_API_URL", &conf.igAPIURL, igmarkets.DemoAPIURL, "IG API URL")
-	e.OptionalString("IG_IDENTIFIER", &conf.igIdentifier, "", "IG Identifier")
-	e.OptionalString("IG_API_KEY", &conf.igAPIKey, "", "IG API key")
-	e.OptionalString("IG_PASSWORD", &conf.igPassword, "", "IG password")
-	e.OptionalString("IG_ACCOUNT", &conf.igAccountID, "", "IG account ID")
-	if err := e.Load(); err != nil {
-		log.WithError(err).Fatal("env loading failed")
-	}
+	conf.instrument = env.String("INSTRUMENT", "CS.D.EURUSD.MINI.IP")
+	conf.igAPIURL = env.String("IG_API_URL", igmarkets.DemoAPIURL)
+	conf.igIdentifier = env.String("IG_IDENTIFIER", "")
+	conf.igAPIKey = env.String("IG_API_KEY", "")
+	conf.igPassword = env.String("IG_PASSWORD", "")
+	conf.igAccountID = env.String("IG_ACCOUNT", "")
 
 	var ctx = context.Background()
 	ig := igmarkets.New(conf.igAPIURL, conf.igAPIKey, conf.igAccountID, conf.igIdentifier, conf.igPassword)
