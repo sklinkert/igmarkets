@@ -56,11 +56,11 @@ func main() {
 		fmt.Printf("Found watchlist: %v\n", list)
 	}
 
-	ig.DeleteFromWatchlist(ctx, watchlistID, "CS.D.EURJPY.CFD.IP")
+	err = ig.DeleteFromWatchlist(ctx, watchlistID, "CS.D.EURJPY.CFD.IP")
 	checkErr(err)
 	fmt.Println("Epic deleted")
 
-	ig.DeleteWatchlist(ctx, watchlistID)
+	err = ig.DeleteWatchlist(ctx, watchlistID)
 	checkErr(err)
 	fmt.Println("Watchlist deleted")
 }

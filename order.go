@@ -159,8 +159,9 @@ type OTCWorkingOrder struct {
 // DeletePositionsOTC - Closes one or more OTC positions
 func (ig *IGMarkets) DeletePositionsOTC(ctx context.Context, deleteReq OTCOrderDeleteRequest) (*DealReference, error) {
 	bodyReq, err := json.Marshal(&deleteReq)
-
-	fmt.Println(string(bodyReq))
+	if err != nil {
+		return nil, fmt.Errorf("igmarkets: cannot marshal: %v", err)
+	}
 	req, err := http.NewRequest("POST", ig.APIURL+"/gateway/deal/positions/otc", bytes.NewReader(bodyReq))
 	if err != nil {
 		return nil, fmt.Errorf("igmarkets: unable to create HTTP request: %v", err)

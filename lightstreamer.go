@@ -1,8 +1,6 @@
 package igmarkets
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -55,6 +53,7 @@ type subscription[T MarketTick | ChartTick | ChartCandle | TradeUpdate] struct {
 	errChan         chan error // set while a reply from the server is pending
 	established     bool
 	unsubscribing   bool
+	stopped         chan struct{} // closed once the consumer wants no more updates
 }
 
 type unsubscription[T MarketTick | ChartTick | ChartCandle | TradeUpdate] struct {
@@ -517,6 +516,8 @@ func (ls *LightStreamerConnection) createSession(sessionVersion2 *SessionVersion
 	createVals.Set("LS_user", sessionVersion2.CurrentAccountId)
 	createVals.Set("LS_password", "CST-"+sessionVersion2.CSTToken+"|"+"XST-"+sessionVersion2.XSTToken)
 
+	createVals.Set("LS_supported_diffs", "") // parseUpdate only understands full values
+
 	createMsg := []byte("create_session\r\n" + createVals.Encode())
 
 	err := ws.WriteMessage(websocket.TextMessage, createMsg)
@@ -792,8 +793,13 @@ func parseUpdate(ls *LightStreamerConnection, update string, itemIDField string,
 		}
 
 		switch field {
-		case "#", "$", "":
-			// null, empty, empty respectively
+		case "":
+			// unchanged
+		case "#", "$":
+			// Null or empty. Numbers keep their last value, but an old trade event must not be delivered again.
+			if target := output.Field(structFields[i+offset]); target.Kind() == reflect.Pointer {
+				target.SetZero()
+			}
 		default:
 			if strings.HasPrefix(field, "^") {
 				fieldCount, err := strconv.ParseInt(field[1:], 10, 64)
@@ -802,7 +808,11 @@ func parseUpdate(ls *LightStreamerConnection, update string, itemIDField string,
 				}
 				offset += int(fieldCount - 1)
 			} else {
-				val, err := convFuncs[i+offset](ls, epic, field)
+				decoded, err := url.PathUnescape(field)
+				if err != nil {
+					return fmt.Errorf("failed to decode field '%s' in update '%s': %w", field, update, err)
+				}
+				val, err := convFuncs[i+offset](ls, epic, decoded)
 				if err != nil {
 					return err
 				}
@@ -998,9 +1008,36 @@ func snapshot[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightStr
 	return *subs
 }
 
+// stopDelivery unblocks the read loop if it is waiting for this consumer.
+func stopDelivery[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightStreamerConnection, channel <-chan T) {
+	var subs any
+	switch any(channel).(type) {
+	case <-chan MarketTick:
+		subs = &ls.marketSubscriptions
+	case <-chan ChartTick:
+		subs = &ls.chartTickSubscriptions
+	case <-chan TradeUpdate:
+		subs = &ls.tradeSubscriptions
+	case <-chan ChartCandle:
+		subs = &ls.chartCandleSubscriptions
+	}
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	for _, sub := range *subs.(*[]*subscription[T]) {
+		if sub.channel == channel {
+			select {
+			case <-sub.stopped:
+			default:
+				close(sub.stopped)
+			}
+		}
+	}
+}
+
 func deliver[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightStreamerConnection, sub *subscription[T], update T) {
 	select {
 	case sub.channel <- update:
+	case <-sub.stopped:
 	case <-ls.ctx.Done():
 	}
 }
@@ -1139,6 +1176,7 @@ func makeNewSubscription[T MarketTick | ChartTick | ChartCandle | TradeUpdate](i
 		items:           items,
 		errChan:         make(chan error, 1),
 		lastStateByItem: make(map[string]T),
+		stopped:         make(chan struct{}),
 	}
 	return subReq
 }
@@ -1153,6 +1191,7 @@ func subscribe[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightSt
 			}
 			return subReq.channel, nil
 		case <-ctx.Done():
+			go cancelSubscription(ls, subReq)
 			return nil, ctx.Err()
 		case <-ls.ctx.Done():
 			return nil, errConnectionClosed
@@ -1164,10 +1203,23 @@ func subscribe[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightSt
 	}
 }
 
+// cancelSubscription removes a subscription whose caller gave up before the server confirmed it.
+func cancelSubscription[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightStreamerConnection, subReq subscription[T]) {
+	close(subReq.stopped)
+	select {
+	case err := <-subReq.errChan:
+		if err == nil {
+			_ = unsubscribe(ls, subReq.channel)
+		}
+	case <-ls.ctx.Done():
+	}
+}
+
 func unsubscribe[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightStreamerConnection, tickChan <-chan T) error {
 	if ls.ctx.Err() != nil {
 		return fmt.Errorf("cannot unsubscribe using a closed lightstreamer connection")
 	}
+	stopDelivery(ls, tickChan)
 	unsubReq := unsubscription[T]{
 		channel: tickChan,
 		errChan: make(chan error, 1),
@@ -1190,147 +1242,4 @@ func (ls *LightStreamerConnection) Close() error {
 	ls.cancelFunc()
 	<-ls.done
 	return nil
-}
-
-const lightStreamerContentType = "application/x-www-form-urlencoded"
-
-// connectToLightStream - Create new lightstreamer session
-func (ig *IGMarkets) lightStreamerConnect(client *http.Client, sessionVersion2 *SessionVersion2) (sessionID, sessionMsg string, err error) {
-	createVals := url.Values{}
-	createVals.Set("LS_op", "create")
-	createVals.Set("LS_cid", "mgQkwtwdysogQz2BJ4Ji kOj2Bg")
-	createVals.Set("LS_adapter_set", "DEFAULT")
-	createVals.Set("LS_user", sessionVersion2.CurrentAccountId)
-	createVals.Set("LS_password", "CST-"+sessionVersion2.CSTToken+"|XST-"+sessionVersion2.XSTToken)
-	createVals.Set("LS_polling", "true")
-	createVals.Set("LS_polling_millis", "0")
-	createVals.Set("LS_idle_millis", "0")
-	bodyBuf := strings.NewReader(createVals.Encode())
-	url := fmt.Sprintf("%s/lightstreamer/create_session.txt", sessionVersion2.LightstreamerEndpoint)
-	resp, err := client.Post(url, lightStreamerContentType, bodyBuf)
-	if err != nil {
-		if resp != nil {
-			body, err2 := io.ReadAll(resp.Body)
-			if err2 != nil {
-				return "", "", fmt.Errorf("calling lightstreamer endpoint %s failed: %v; reading HTTP body also failed: %v",
-					url, err, err2)
-			}
-			return "", "", fmt.Errorf("calling lightstreamer endpoint %s failed: %v http.StatusCode:%d Body: %q",
-				url, err, resp.StatusCode, string(body))
-		}
-		return "", "", fmt.Errorf("calling lightstreamer endpoint %q failed: %v", url, err)
-	}
-	respBody, _ := io.ReadAll(resp.Body)
-	sessionMsg = string(respBody[:])
-	if !strings.HasPrefix(sessionMsg, "OK") {
-		return "", "", fmt.Errorf("unexpected response from lightstreamer session endpoint %q: %q", url, sessionMsg)
-	}
-	sessionParts := strings.Split(sessionMsg, "\r\n")
-	sessionID = sessionParts[1]
-	sessionID = strings.ReplaceAll(sessionID, "SessionId:", "")
-	return sessionID, sessionMsg, nil
-}
-
-func (ig *IGMarkets) lightstreamerReadSubscription(epics []string, tickReceiver chan MarketTick, resp *http.Response) {
-	const epicNameUnknown = "unknown"
-	var lastTicks = make(map[string]MarketTick, len(epics)) // epic -> tick
-
-	defer close(tickReceiver)
-
-	// map table index -> epic name
-	var epicIndex = make(map[string]string, len(epics))
-	for i, epic := range epics {
-		epicIndex[fmt.Sprintf("1,%d", i+1)] = epic
-	}
-
-	splitFunc := func(data []byte, atEOF bool) (advance int, token []byte, err error) {
-		if atEOF && len(data) == 0 {
-			return 0, nil, nil
-		}
-
-		if i := bytes.Index(data, []byte("\r\n")); i >= 0 {
-			return i + 2, data[0:i], nil
-		}
-
-		if atEOF {
-			return len(data), data, nil
-		}
-
-		return
-	}
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Split(splitFunc)
-	scanner.Buffer(make([]byte, 16384), 16384)
-
-	var err error
-	for {
-		var priceMsg string
-		if scanner.Scan() {
-			priceMsg = scanner.Text()
-		} else {
-			err := scanner.Err()
-			if err == nil {
-				break
-			} else {
-				fmt.Printf("reading lightstreamer subscription failed: %v", err)
-			}
-		}
-		priceParts := strings.Split(priceMsg, "|")
-
-		// Server ends streaming
-		if priceMsg == "LOOP" {
-			fmt.Printf("ending\n")
-			break
-		}
-
-		if len(priceParts) < 5 {
-			fmt.Printf("Malformed price message: %q\n", priceMsg)
-			continue
-		}
-
-		var parsedTime time.Time
-		if priceParts[1] != "" {
-			priceTime := priceParts[1]
-			now := time.Now().In(ig.TimeZoneLightStreamer)
-			parsedTime, err = time.ParseInLocation("2006-1-2 15:04:05", fmt.Sprintf("%d-%d-%d %s",
-				now.Year(), now.Month(), now.Day(), priceTime), ig.TimeZoneLightStreamer)
-			if err != nil {
-				fmt.Printf("parsing time failed: %v time=%q\n", err, priceTime)
-				continue
-			}
-		}
-		tableIndex := priceParts[0]
-		priceBid, _ := strconv.ParseFloat(priceParts[2], 64)
-		priceAsk, _ := strconv.ParseFloat(priceParts[3], 64)
-
-		epic, found := epicIndex[tableIndex]
-		if !found {
-			fmt.Printf("unknown epic %q\n", tableIndex)
-			epic = epicNameUnknown
-		}
-
-		if epic != epicNameUnknown {
-			var lastTick, found = lastTicks[epic]
-			if found {
-				if priceAsk == 0 {
-					priceAsk = lastTick.Ask
-				}
-				if priceBid == 0 {
-					priceBid = lastTick.Bid
-				}
-				if parsedTime.IsZero() {
-					parsedTime = lastTick.Time
-				}
-			}
-		}
-
-		tick := MarketTick{
-			Epic: epic,
-			Time: parsedTime,
-			Bid:  priceBid,
-			Ask:  priceAsk,
-		}
-		tickReceiver <- tick
-		lastTicks[epic] = tick
-	}
 }

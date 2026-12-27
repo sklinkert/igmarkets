@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -36,15 +37,24 @@ func (s *fakeSession) subID(group string) string {
 
 type fakeServer struct {
 	*httptest.Server
-	sessions chan *fakeSession
+	sessions     chan *fakeSession
+	beforeSubOK  func(group string)
+	replies      map[string]string // command -> reply that replaces the default one
+	rejections   atomic.Int32      // number of upcoming subscriptions to reject
+	unsubscribed chan string
+	priceCalls   atomic.Int32
 }
 
 func newFakeServer(t *testing.T) *fakeServer {
 	t.Helper()
-	srv := &fakeServer{sessions: make(chan *fakeSession, 100)}
+	srv := &fakeServer{sessions: make(chan *fakeSession, 100), unsubscribed: make(chan string, 1000)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/gateway/deal/session", func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(SessionVersion2{LightstreamerEndpoint: srv.URL, CurrentAccountId: "ACC"})
+	})
+	mux.HandleFunc("/gateway/deal/prices/", func(w http.ResponseWriter, _ *http.Request) {
+		srv.priceCalls.Add(1)
+		_, _ = w.Write([]byte(`{"prices":[{"snapshotTimeUTC":"2024-01-02T12:00:00"}]}`))
 	})
 	mux.HandleFunc("/lightstreamer", srv.serveStream)
 	srv.Server = httptest.NewServer(mux)
@@ -67,10 +77,18 @@ func (srv *fakeServer) serveStream(w http.ResponseWriter, r *http.Request) {
 		}
 		command, params, _ := strings.Cut(string(msg), "\r\n")
 		vals, _ := url.ParseQuery(params)
+		if reply, ok := srv.replies[command]; ok {
+			s.send(reply)
+			continue
+		}
 		switch command {
 		case "wsok":
 			s.send("WSOK")
 		case "create_session":
+			if diffs, ok := vals["LS_supported_diffs"]; !ok || diffs[0] != "" {
+				s.send("CONERR,0,client must opt out of diffs")
+				continue
+			}
 			s.send("CONOK,SESSION,50000,5000,host")
 		case "bind_session":
 			srv.sessions <- s
@@ -79,12 +97,19 @@ func (srv *fakeServer) serveStream(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case vals.Get("LS_op") == "delete":
 				s.send("UNSUB," + subID)
-			case strings.Contains(group, "REJECT"):
+				select {
+				case srv.unsubscribed <- subID:
+				default:
+				}
+			case strings.Contains(group, "REJECT") || srv.rejections.Add(-1) >= 0:
 				s.send(fmt.Sprintf("REQERR,%s,17,rejected", vals.Get("LS_reqId")))
 			default:
 				s.mu.Lock()
 				s.subs[group] = subID
 				s.mu.Unlock()
+				if srv.beforeSubOK != nil {
+					srv.beforeSubOK(group)
+				}
 				s.send(fmt.Sprintf("SUBOK,%s,1,1", subID))
 			}
 		}

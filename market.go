@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 )
 
 // MarketData - Subset of OTCWorkingOrder
@@ -113,8 +114,8 @@ func (ig *IGMarkets) MarketSearch(ctx context.Context, term string) (*MarketSear
 	bodyReq := new(bytes.Buffer)
 
 	// E.g. https://demo-api.ig.com/gateway/deal/markets?searchTerm=DE0005008007
-	url := fmt.Sprintf("%s/gateway/deal/markets?searchTerm=%s", ig.APIURL, term)
-	req, err := http.NewRequest("GET", url, bodyReq)
+	searchURL := fmt.Sprintf("%s/gateway/deal/markets?searchTerm=%s", ig.APIURL, url.QueryEscape(term))
+	req, err := http.NewRequest("GET", searchURL, bodyReq)
 	if err != nil {
 		return nil, fmt.Errorf("igmarkets: unable to get markets data: %v", err)
 	}
