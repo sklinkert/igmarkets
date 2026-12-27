@@ -157,7 +157,7 @@ if err != nil {
 }
 defer conn.Close()
 
-ticks, err := conn.SubscribeMarkets(ctx, 100, "CS.D.BITCOIN.CFD.IP")
+ticks, err := conn.SubscribeChartTicks(ctx, 100, "CS.D.BITCOIN.CFD.IP")
 if err != nil {
 	slog.Error("subscribing failed", "error", err)
 	return

@@ -1,11 +1,10 @@
 package igmarkets
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"net/http"
-	"strings"
+	"net/url"
 	"time"
 )
 
@@ -82,28 +81,53 @@ const (
 	WORKING_ORDER_DELETED     ActionType = "WORKING_ORDER_DELETED"
 )
 
-// GetActivity - Returns the account activity history
+type activityPage struct {
+	ActivityResponse
+	Metadata struct {
+		Paging struct {
+			Next string `json:"next"`
+		} `json:"paging"`
+	} `json:"metadata"`
+}
+
+// GetActivity - Returns the complete account activity history, fetching as many pages as needed
 func (ig *IGMarkets) GetActivity(ctx context.Context, from, to time.Time) (*ActivityResponse, error) {
-	var parameters = []string{
-		"detailed=true",
-		fmt.Sprintf("from=%s", from.Format(timeFormat)),
-		fmt.Sprintf("to=%s", to.Format(timeFormat)),
+	parameters := url.Values{
+		"detailed": {"true"},
+		"from":     {from.Format(timeFormat)},
+		"to":       {to.Format(timeFormat)},
+		"pageSize": {"500"},
 	}
 
-	bodyReq := new(bytes.Buffer)
+	result := &ActivityResponse{}
+	seen := make(map[string]bool)
+	for {
+		query := parameters.Encode()
+		if seen[query] {
+			return nil, fmt.Errorf("igmarkets: activity paging returned the same page twice: %s", query)
+		}
+		seen[query] = true
 
-	url := fmt.Sprintf("%s/gateway/deal/history/activity?%s", ig.APIURL, strings.Join(parameters, "&"))
-	req, err := http.NewRequest("GET", url, bodyReq)
-	if err != nil {
-		return nil, fmt.Errorf("igmarkets: unable to create HTTP request: %v", err)
+		req, err := http.NewRequest("GET", fmt.Sprintf("%s/gateway/deal/history/activity?%s", ig.APIURL, query), nil)
+		if err != nil {
+			return nil, fmt.Errorf("igmarkets: unable to create HTTP request: %v", err)
+		}
+		igResponseInterface, err := ig.doRequest(ctx, req, 3, activityPage{})
+		if err != nil {
+			return nil, err
+		}
+		page, _ := igResponseInterface.(*activityPage)
+		result.Activities = append(result.Activities, page.Activities...)
+
+		if page.Metadata.Paging.Next == "" {
+			return result, nil
+		}
+		next, err := url.Parse(page.Metadata.Paging.Next)
+		if err != nil {
+			return nil, fmt.Errorf("igmarkets: invalid link to next activity page: %v", err)
+		}
+		for key, values := range next.Query() {
+			parameters[key] = values
+		}
 	}
-
-	endpointVersion := 3
-	igResponseInterface, err := ig.doRequest(ctx, req, endpointVersion, ActivityResponse{})
-	if err != nil {
-		return nil, err
-	}
-
-	igResponse, _ := igResponseInterface.(*ActivityResponse)
-	return igResponse, nil
 }

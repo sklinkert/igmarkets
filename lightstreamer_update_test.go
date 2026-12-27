@@ -11,10 +11,13 @@ import (
 )
 
 func TestMarketState_ParseRoundTrip(t *testing.T) {
-	for state := CLOSED; state <= AUCTION_NO_SUSPENDED; state++ {
+	for state := CLOSED; state <= SUSPENDED; state++ {
 		if got := MarketState(0).Parse(state.String()); got != state {
 			t.Errorf("%s parsed as %s", state, got)
 		}
+	}
+	if got := MarketState(0).Parse("SUSPENDED"); got != SUSPENDED {
+		t.Errorf("got %s", got)
 	}
 	if got := MarketState(0).Parse("garbage"); got != UNKNOWN_MARKET_STATE {
 		t.Errorf("got %s", got)
@@ -264,12 +267,13 @@ func TestLightStreamer_DatesOldTimesFromPriceHistory(t *testing.T) {
 	ls, session := connect(t, srv)
 	ticks := subscribeMarket(t, ls, "E")
 
+	// 23:30 UTC is already the next day in London during summer time
 	london, err := time.LoadLocation("Europe/London")
 	if err != nil {
 		t.Fatal(err)
 	}
 	clock := time.Now().In(london).Add(-2 * time.Hour).Format("15:04:05")
-	want, err := time.ParseInLocation(time.DateTime, "2024-01-02 "+clock, london)
+	want, err := time.ParseInLocation(time.DateTime, "2024-07-03 "+clock, london)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,4 +297,114 @@ func TestNew_AcceptsOnlyKnownURLs(t *testing.T) {
 		}
 	}()
 	New("https://example.com", "", "", "", "")
+}
+
+func TestLightStreamer_DatesOldTimesWhenPriceLookupFails(t *testing.T) {
+	srv := newFakeServer(t)
+	srv.pricesFail.Store(true)
+	ls, session := connect(t, srv)
+	ticks := subscribeMarket(t, ls, "E")
+
+	london, err := time.LoadLocation("Europe/London")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, age := range []time.Duration{2 * time.Hour, 23 * time.Hour} {
+		want := time.Now().In(london).Add(-age).Truncate(time.Second)
+		session.send("U," + session.subID("MARKET:E") + ",1,^4|" + want.Format("15:04:05"))
+		if got := receive(t, ticks, "tick").Time; !got.Equal(want) {
+			t.Errorf("got %s, want %s", got, want)
+		}
+	}
+	if got := srv.priceCalls.Load(); got != 1 {
+		t.Errorf("fetched prices %d times, want 1", got)
+	}
+	within(t, "close", ls.Close)
+}
+
+func TestParseUpdate_NullKeepsLastPrice(t *testing.T) {
+	tick := MarketTick{Bid: 1.5, Ask: 1.6}
+	if err := parseUpdate(nil, "#|$", "Epic", reflect.ValueOf(&tick)); err != nil {
+		t.Fatal(err)
+	}
+	if tick.Bid != 1.5 || tick.Ask != 1.6 {
+		t.Errorf("got %+v", tick)
+	}
+}
+
+func TestLightStreamer_SlowConsumerDoesNotDelayOthers(t *testing.T) {
+	srv := newFakeServer(t)
+	ls, session := connect(t, srv)
+	var trades <-chan TradeUpdate
+	within(t, "subscribe trades", func() (err error) {
+		trades, err = ls.SubscribeTradeUpdates(t.Context(), 0, "ACC")
+		return err
+	})
+	ticks := subscribeMarket(t, ls, "E")
+
+	const count = maxPendingUpdates + 100
+	updates := make([]string, count)
+	for i := range updates {
+		updates[i] = fmt.Sprintf(`U,%s,1,{"dealId":"%d"}`, session.subID("TRADE:ACC"), i)
+	}
+	session.send(updates...)
+	expectTick(t, session, ticks, "E")
+
+	for i := range count {
+		if got := receive(t, trades, "trade").Confirms.DealID; got != fmt.Sprint(i) {
+			t.Fatalf("got trade %s, want %d", got, i)
+		}
+	}
+	within(t, "close", ls.Close)
+	waitClosed(t, trades, "trades")
+}
+
+func TestForwardUpdates_DropsOldestAtLimit(t *testing.T) {
+	sub := makeNewSubscription[MarketTick]([]string{"E"}, 0)
+	go forwardUpdates(&sub, 3)
+	for bid := range 5 {
+		deliver(&sub, MarketTick{Bid: float64(bid)})
+	}
+	for want := 2; want < 5; want++ {
+		if got := receive(t, sub.channel, "tick").Bid; got != float64(want) {
+			t.Errorf("got %v, want %d", got, want)
+		}
+	}
+	close(sub.stopped)
+	waitClosed(t, sub.channel, "ticks")
+}
+
+func TestLastPriceTime_Caching(t *testing.T) {
+	price := `{"prices":[{"snapshotTimeUTC":"2024-01-02T03:04:05"}]}`
+	for name, tt := range map[string]struct {
+		response string
+		lifetime time.Duration
+		wantErr  bool
+	}{
+		"found":        {price, time.Hour, false},
+		"no prices":    {`{"prices":[]}`, 5 * time.Minute, true},
+		"invalid time": {`{"prices":[{"snapshotTimeUTC":"x"}]}`, 5 * time.Minute, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			calls := 0
+			ig := newRESTClient(t, func(w http.ResponseWriter, _ *http.Request) {
+				calls++
+				_, _ = fmt.Fprint(w, tt.response)
+			})
+			ls := &LightStreamerConnection{ig: ig, ctx: t.Context(), lastPriceTimes: make(map[string]priceTimeLookup)}
+			now := time.Now()
+			for i, step := range []struct {
+				age       time.Duration
+				wantCalls int
+			}{{0, 1}, {tt.lifetime - time.Second, 1}, {tt.lifetime, 2}} {
+				got, err := ls.lastPriceTime("E", now.Add(step.age))
+				if (err != nil) != tt.wantErr || got.IsZero() != tt.wantErr {
+					t.Errorf("step %d: got %s, error %v", i, got, err)
+				}
+				if calls != step.wantCalls {
+					t.Errorf("step %d: %d lookups, want %d", i, calls, step.wantCalls)
+				}
+			}
+		})
+	}
 }

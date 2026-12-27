@@ -2,6 +2,7 @@ package igmarkets
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -52,7 +53,7 @@ func endpointTests() []endpointTest {
 		{name: "GetAccountPreferences", method: "GET", uri: "/gateway/deal/accounts/preferences", version: "1", response: `{"trailingStopsEnabled":true}`,
 			call: func(ctx context.Context, ig *IGMarkets) (any, error) { return ig.GetAccountPreferences(ctx) },
 			want: &AccountsPreferences{TrailingStopsEnabled: true}},
-		{name: "GetActivity", method: "GET", uri: "/gateway/deal/history/activity?detailed=true&from=2024-01-02T03:04:05&to=2024-01-02T04:04:05", version: "3", response: `{"activities":[{"dealId":"D"}]}`,
+		{name: "GetActivity", method: "GET", uri: "/gateway/deal/history/activity?detailed=true&from=2024-01-02T03%3A04%3A05&pageSize=500&to=2024-01-02T04%3A04%3A05", version: "3", response: `{"activities":[{"dealId":"D"}]}`,
 			call: func(ctx context.Context, ig *IGMarkets) (any, error) { return ig.GetActivity(ctx, from, to) },
 			want: &ActivityResponse{Activities: []Activity{{DealID: "D"}}}},
 		{name: "GetTransactions", method: "GET", uri: "/gateway/deal/history/transactions?from=2024-01-02T03:04:05&type=ALL&pageSize=0", version: "2", response: `{"transactions":[{"reference":"R"}]}`,
@@ -292,5 +293,41 @@ func TestLoginVersion2_ReadsTokensFromHeaders(t *testing.T) {
 	}
 	if got.CSTToken != "cst" || got.XSTToken != "xst" || got.CurrentAccountId != "A" {
 		t.Errorf("got %+v", got)
+	}
+}
+
+func TestGetActivity_FollowsPages(t *testing.T) {
+	from := time.Date(2024, 1, 2, 3, 0, 0, 0, time.UTC)
+	call := func(lastNext string) (*ActivityResponse, []string, error) {
+		var queries []string
+		ig := newRESTClient(t, func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query()
+			queries = append(queries, q.Get("from")+" "+q.Get("to")+" "+q.Get("detailed")+" "+q.Get("pageSize"))
+			next := `"/history/activity?version=3&from=2024-01-02T03:00:00&to=2024-01-02T03:30:00&detailed=true&pageSize=500"`
+			if len(queries) > 1 {
+				next = lastNext
+			}
+			_, _ = fmt.Fprintf(w, `{"activities":[{"dealId":"D%d"}],"metadata":{"paging":{"next":%s,"size":500}}}`, len(queries), next)
+		})
+		r, err := ig.GetActivity(t.Context(), from, from.Add(time.Hour))
+		return r, queries, err
+	}
+
+	got, queries, err := call("null")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []Activity{{DealID: "D1"}, {DealID: "D2"}}; !reflect.DeepEqual(got.Activities, want) {
+		t.Errorf("got %+v", got.Activities)
+	}
+	if want := []string{"2024-01-02T03:00:00 2024-01-02T04:00:00 true 500", "2024-01-02T03:00:00 2024-01-02T03:30:00 true 500"}; !reflect.DeepEqual(queries, want) {
+		t.Errorf("got queries %q", queries)
+	}
+
+	if _, _, err := call(`"/history/activity?to=2024-01-02T03:30:00"`); err == nil {
+		t.Error("endless paging: got no error")
+	}
+	if _, _, err := call(`":bad"`); err == nil {
+		t.Error("invalid link: got no error")
 	}
 }

@@ -43,6 +43,7 @@ type fakeServer struct {
 	rejections   atomic.Int32      // number of upcoming subscriptions to reject
 	unsubscribed chan string
 	priceCalls   atomic.Int32
+	pricesFail   atomic.Bool
 }
 
 func newFakeServer(t *testing.T) *fakeServer {
@@ -54,7 +55,11 @@ func newFakeServer(t *testing.T) *fakeServer {
 	})
 	mux.HandleFunc("/gateway/deal/prices/", func(w http.ResponseWriter, _ *http.Request) {
 		srv.priceCalls.Add(1)
-		_, _ = w.Write([]byte(`{"prices":[{"snapshotTimeUTC":"2024-01-02T12:00:00"}]}`))
+		if srv.pricesFail.Load() {
+			http.Error(w, "allowance exceeded", http.StatusForbidden)
+			return
+		}
+		_, _ = w.Write([]byte(`{"prices":[{"snapshotTimeUTC":"2024-07-02T23:30:00"}]}`))
 	})
 	mux.HandleFunc("/lightstreamer", srv.serveStream)
 	srv.Server = httptest.NewServer(mux)
