@@ -99,7 +99,13 @@ func (srv *fakeServer) serveStream(w http.ResponseWriter, r *http.Request) {
 			srv.sessions <- s
 		case "control":
 			subID, group := vals.Get("LS_subId"), vals.Get("LS_group")
+			wantAdapter := ""
+			if strings.HasPrefix(group, "PRICE:") {
+				wantAdapter = "Pricing"
+			}
 			switch {
+			case vals.Get("LS_data_adapter") != wantAdapter:
+				s.send(fmt.Sprintf("REQERR,%s,17,wrong data adapter", vals.Get("LS_reqId")))
 			case vals.Get("LS_op") == "delete":
 				s.send("UNSUB," + subID)
 				select {
