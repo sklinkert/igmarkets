@@ -91,11 +91,11 @@ func main() {
         // Place a new order
         order := igmarkets.OTCOrderRequest{
                 Epic:           "CS.D.EURUSD.CFD.IP",
-                OrderType:      "MARKET",
+                OrderType:      igmarkets.OrderTypeMarket,
                 CurrencyCode:   "USD",
-                Direction:      "BUY",
+                Direction:      igmarkets.DirectionBuy,
                 Size:           1.0,
-                Expiry:         "-",
+                Expiry:         igmarkets.ExpiryNone,
                 StopDistance:   10, // Pips
                 LimitDistance:  5,  // Pips
                 GuaranteedStop: true,

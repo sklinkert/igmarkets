@@ -85,7 +85,7 @@ func endpointTests() []endpointTest {
 		{name: "PlaceOTCOrder", method: "POST", uri: "/gateway/deal/positions/otc", version: "2", response: ref,
 			body: `{"epic":"E","forceOpen":true,"orderType":"MARKET","currencyCode":"USD","direction":"BUY","expiry":"-","size":1.5,"trailingStop":false,"guaranteedStop":false}`,
 			call: func(ctx context.Context, ig *IGMarkets) (any, error) {
-				return ig.PlaceOTCOrder(ctx, OTCOrderRequest{Epic: "E", ForceOpen: true, OrderType: "MARKET", CurrencyCode: "USD", Direction: "BUY", Expiry: "-", Size: 1.5})
+				return ig.PlaceOTCOrder(ctx, OTCOrderRequest{Epic: "E", ForceOpen: true, OrderType: OrderTypeMarket, CurrencyCode: "USD", Direction: DirectionBuy, Expiry: ExpiryNone, Size: 1.5})
 			}, want: wantRef},
 		{name: "UpdateOTCOrder", method: "PUT", uri: "/gateway/deal/positions/otc/D", version: "2", response: ref,
 			body: `{"stopLevel":1,"limitLevel":2,"trailingStop":false}`,
@@ -95,12 +95,12 @@ func endpointTests() []endpointTest {
 		{name: "CloseOTCPosition", method: "POST", override: "DELETE", uri: "/gateway/deal/positions/otc", version: "1", response: ref,
 			body: `{"dealId":"D","direction":"SELL","orderType":"MARKET","size":1}`,
 			call: func(ctx context.Context, ig *IGMarkets) (any, error) {
-				return ig.CloseOTCPosition(ctx, OTCPositionCloseRequest{DealID: "D", Direction: "SELL", OrderType: "MARKET", Size: 1})
+				return ig.CloseOTCPosition(ctx, OTCPositionCloseRequest{DealID: "D", Direction: DirectionSell, OrderType: OrderTypeMarket, Size: 1})
 			}, want: wantRef},
 		{name: "DeletePositionsOTC", method: "POST", override: "DELETE", uri: "/gateway/deal/positions/otc", version: "1", response: ref,
 			body: `{"dealId":"D","direction":"SELL","orderType":"MARKET","size":1}`,
 			call: func(ctx context.Context, ig *IGMarkets) (any, error) {
-				return ig.DeletePositionsOTC(ctx, OTCOrderDeleteRequest{DealId: "D", Direction: "SELL", OrderType: "MARKET", Size: 1})
+				return ig.DeletePositionsOTC(ctx, OTCOrderDeleteRequest{DealId: "D", Direction: DirectionSell, OrderType: OrderTypeMarket, Size: 1})
 			}, want: wantRef},
 		{name: "GetDealConfirmation", method: "GET", uri: "/gateway/deal/confirms/REF", version: "1", response: `{"dealId":"D","dealStatus":"ACCEPTED"}`,
 			call: func(ctx context.Context, ig *IGMarkets) (any, error) { return ig.GetDealConfirmation(ctx, "REF") },
@@ -108,7 +108,7 @@ func endpointTests() []endpointTest {
 		{name: "PlaceOTCWorkingOrder", method: "POST", uri: "/gateway/deal/workingorders/otc", version: "2", response: ref,
 			body: `{"currencyCode":"USD","direction":"BUY","epic":"E","expiry":"-","forceOpen":false,"guaranteedStop":false,"level":3,"size":1,"type":"LIMIT"}`,
 			call: func(ctx context.Context, ig *IGMarkets) (any, error) {
-				return ig.PlaceOTCWorkingOrder(ctx, OTCWorkingOrderRequest{CurrencyCode: "USD", Direction: "BUY", Epic: "E", Expiry: "-", Level: 3, Size: 1, Type: "LIMIT"})
+				return ig.PlaceOTCWorkingOrder(ctx, OTCWorkingOrderRequest{CurrencyCode: "USD", Direction: DirectionBuy, Epic: "E", Expiry: ExpiryNone, Level: 3, Size: 1, Type: WorkingOrderTypeLimit})
 			}, want: wantRef},
 		{name: "GetOTCWorkingOrders", method: "GET", uri: "/gateway/deal/workingorders/", version: "2", response: `{"workingOrders":[{"workingOrderData":{"dealId":"D"}}]}`,
 			call: func(ctx context.Context, ig *IGMarkets) (any, error) { return ig.GetOTCWorkingOrders(ctx) },
