@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -13,13 +14,16 @@ import (
 	"net/url"
 	"reflect"
 	"runtime/pprof"
+	"slices"
 	"strconv"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
 )
+
+var errConnectionClosed = errors.New("lightstreamer connection closed")
 
 type LightStreamerConnection struct {
 	ig                       *IGMarkets
@@ -28,11 +32,11 @@ type LightStreamerConnection struct {
 	sessionBindTime          time.Time
 	wsConn                   *websocket.Conn
 	nextSubscriptionId       int
-	heartbeatTicker          *time.Ticker
 	ctx                      context.Context
 	cancelFunc               func()
-	lastError                error
-	closeRequested           atomic.Bool
+	closeSocket              func()
+	done                     chan struct{}
+	mu                       sync.Mutex // guards the subscription lists and the reply state of their entries
 	marketSubscriptions      []*subscription[MarketTick]
 	chartTickSubscriptions   []*subscription[ChartTick]
 	chartCandleSubscriptions []*subscription[ChartCandle]
@@ -48,7 +52,9 @@ type subscription[T MarketTick | ChartTick | ChartCandle | TradeUpdate] struct {
 	items           []string
 	scale           string // Used for ChartCandle subscriptions
 	lastStateByItem map[string]T
-	errChan         chan error
+	errChan         chan error // set while a reply from the server is pending
+	established     bool
+	unsubscribing   bool
 }
 
 type unsubscription[T MarketTick | ChartTick | ChartCandle | TradeUpdate] struct {
@@ -344,20 +350,66 @@ func init() {
 	}
 }
 
+// NewLightStreamerConnection opens a streaming connection that reconnects on errors.
+// It lives until Close is called or ctx is done, then all subscription channels are closed.
 func (ig *IGMarkets) NewLightStreamerConnection(ctx context.Context) (*LightStreamerConnection, error) {
-	lsConn := &LightStreamerConnection{
+	ls := &LightStreamerConnection{
 		ig:                    ig,
 		nextSubscriptionId:    1,
+		done:                  make(chan struct{}),
 		subscriptionReqChan:   make(chan interface{}),
 		priceTimestampsByEpic: make(map[string]struct{ fetchTime, priceTime time.Time }),
 	}
+	ls.ctx, ls.cancelFunc = context.WithCancel(ctx)
 
-	ctx, lsConn.cancelFunc = context.WithCancel(ctx)
-	lsConn.ctx = ctx
+	if err := ls.connect(); err != nil {
+		ls.cancelFunc()
+		return nil, err
+	}
+	go ls.run()
 
-	sessionVersion2, err := ig.LoginVersion2(ctx)
+	return ls, nil
+}
+
+// run owns the connection state: it only reconnects while no read or write loop is active.
+func (ls *LightStreamerConnection) run() {
+	defer close(ls.done)
+	defer ls.closeSubscriptions()
+	for {
+		err := ls.serve()
+		if ls.ctx.Err() != nil {
+			return
+		}
+
+		slog.Error("lightstreamer connection error, recreating subscriptions", "error", err)
+		ls.settlePendingRequests(err)
+		err = retryWithBackoff(ls.ctx, ls.connect, func(err error, duration time.Duration) {
+			slog.Warn("lightstreamer reconnect failed, retrying", "retry_in", duration, "error", err)
+		})
+		if err != nil {
+			return
+		}
+	}
+}
+
+// serve runs the read and write loops until one of them fails and both have stopped.
+func (ls *LightStreamerConnection) serve() error {
+	errChan := make(chan error, 2)
+	stop := make(chan struct{})
+	go func() { errChan <- ls.readLoop() }()
+	go func() { errChan <- ls.writeLoop(stop) }()
+
+	err := <-errChan
+	close(stop)
+	ls.closeSocket()
+	<-errChan
+	return err
+}
+
+func (ls *LightStreamerConnection) connect() (err error) {
+	sessionVersion2, err := ls.ig.LoginVersion2(ls.ctx)
 	if err != nil {
-		return nil, fmt.Errorf("error during login version 2: %w", err)
+		return fmt.Errorf("error during login version 2: %w", err)
 	}
 
 	dialer := &websocket.Dialer{
@@ -365,67 +417,75 @@ func (ig *IGMarkets) NewLightStreamerConnection(ctx context.Context) (*LightStre
 	}
 
 	endpoint := strings.Replace(strings.Replace(sessionVersion2.LightstreamerEndpoint, "https://", "wss://", 1), "http://", "ws://", 1)
-	ws, resp, err := dialer.Dial(fmt.Sprintf("%s/lightstreamer", endpoint), http.Header{})
+	ws, resp, err := dialer.DialContext(ls.ctx, fmt.Sprintf("%s/lightstreamer", endpoint), http.Header{})
 	if err != nil {
 		if resp != nil {
-			respBody, err := io.ReadAll(resp.Body)
-			if err != nil {
-				return nil, fmt.Errorf("error when reading websockets response body: %w", err)
+			respBody, readErr := io.ReadAll(resp.Body)
+			if readErr != nil {
+				return fmt.Errorf("error when reading websockets response body: %w", readErr)
 			}
 			if len(respBody) > 0 {
-				return nil, fmt.Errorf("error during websockets dial (response %d : %s): %w", resp.StatusCode, respBody, err)
+				return fmt.Errorf("error during websockets dial (response %d : %s): %w", resp.StatusCode, respBody, err)
 			}
-			return nil, fmt.Errorf("error during websockets dial (response %d): %w", resp.StatusCode, err)
-		} else {
-			return nil, fmt.Errorf("error during websockets dial: %w", err)
+			return fmt.Errorf("error during websockets dial (response %d): %w", resp.StatusCode, err)
 		}
+		return fmt.Errorf("error during websockets dial: %w", err)
 	}
-	lsConn.wsConn = ws
+
+	ls.wsConn = ws
+	stopCloseOnDone := context.AfterFunc(ls.ctx, func() {
+		_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseGoingAway, ""), time.Now().Add(time.Second))
+		_ = ws.Close()
+	})
+	ls.closeSocket = func() {
+		stopCloseOnDone()
+		_ = ws.Close()
+	}
+	defer func() {
+		if err != nil {
+			ls.closeSocket()
+		}
+	}()
 
 	// to ensure creation fails if server is unresponsive for too long
 	err = ws.SetReadDeadline(time.Now().Add(time.Second * 60))
 	if err != nil {
-		_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseAbnormalClosure, ""), time.Now().Add(time.Second*5))
-		return nil, fmt.Errorf("error setting read deadline: %w", err)
+		return fmt.Errorf("error setting read deadline: %w", err)
 	}
 	err = ws.SetWriteDeadline(time.Now().Add(time.Second * 60))
 	if err != nil {
-		_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseAbnormalClosure, ""), time.Now().Add(time.Second*5))
-		return nil, fmt.Errorf("error setting write deadline: %w", err)
+		return fmt.Errorf("error setting write deadline: %w", err)
 	}
 
-	err = lsConn.validateWebsocketConnection()
+	err = ls.validateWebsocketConnection()
 	if err != nil {
-		return nil, err
+		return err
 	}
 
-	err = lsConn.createSession(sessionVersion2)
+	err = ls.createSession(sessionVersion2)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
-	err = lsConn.bindSession()
+	err = ls.bindSession()
 	if err != nil {
-		return nil, err
+		return err
+	}
+
+	err = ls.resubscribeAll()
+	if err != nil {
+		return fmt.Errorf("error recreating subscriptions: %w", err)
 	}
 
 	err = ws.SetReadDeadline(time.Time{})
 	if err != nil {
-		_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseAbnormalClosure, ""), time.Now().Add(time.Second*5))
-		return nil, fmt.Errorf("error setting empty read deadline: %w", err)
+		return fmt.Errorf("error setting empty read deadline: %w", err)
 	}
 	err = ws.SetWriteDeadline(time.Time{})
 	if err != nil {
-		_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseAbnormalClosure, ""), time.Now().Add(time.Second*5))
-		return nil, fmt.Errorf("error setting empty write deadline: %w", err)
+		return fmt.Errorf("error setting empty write deadline: %w", err)
 	}
-
-	lsConn.heartbeatTicker = time.NewTicker(5 * time.Second)
-	go lsConn.readLoop()
-
-	go lsConn.writeLoop(ctx)
-
-	return lsConn, nil
+	return nil
 }
 
 func (ls *LightStreamerConnection) validateWebsocketConnection() error {
@@ -517,202 +577,88 @@ func (ls *LightStreamerConnection) bindSession() error {
 	return nil
 }
 
-func (ls *LightStreamerConnection) writeLoop(ctx context.Context) {
+func (ls *LightStreamerConnection) writeLoop(stop <-chan struct{}) error {
 	pprof.SetGoroutineLabels(pprof.WithLabels(context.Background(), pprof.Labels("func", "LightStreamerConnection.writeLoop")))
+	heartbeatTicker := time.NewTicker(5 * time.Second)
+	defer heartbeatTicker.Stop()
 	for {
+		var err error
 		select {
-		case <-ls.heartbeatTicker.C:
+		case <-stop:
+			return nil
+		case <-heartbeatTicker.C:
 			hbVals := url.Values{}
 			hbVals.Set("LS_session", ls.sessionID)
-			hbMsg := []byte("heartbeat\r\n" + hbVals.Encode())
-			err := ls.wsConn.WriteMessage(websocket.TextMessage, hbMsg)
-			if err != nil {
-				if !ls.closeRequested.Load() {
-					ls.fatalError(err)
-				}
-			}
-		case <-ctx.Done():
-			return
+			err = ls.wsConn.WriteMessage(websocket.TextMessage, []byte("heartbeat\r\n"+hbVals.Encode()))
 		case subReqI := <-ls.subscriptionReqChan:
+			// Read loop should handle REQOK/SUBOK/UNSUB/ERROR
 			switch subReq := subReqI.(type) {
-			case subscription[ChartTick]:
-				ls.nextSubscriptionId++
-				requestID := rand.Int63()
-				var items = make([]string, len(subReq.items))
-				for i, epic := range subReq.items {
-					items[i] = fmt.Sprintf("CHART:%s:TICK", epic)
-				}
-				subReq.requestID = fmt.Sprintf("%d", requestID)
-				subReq.subscriptionId = fmt.Sprintf("%d", ls.nextSubscriptionId)
-				subReq.lastStateByItem = make(map[string]ChartTick)
-				ctrlVals := url.Values{}
-				ctrlVals.Set("LS_op", "add")
-				ctrlVals.Set("LS_mode", "DISTINCT")
-				ctrlVals.Set("LS_snapshot", "true")
-				ctrlVals.Set("LS_subId", fmt.Sprintf("%s", subReq.subscriptionId))
-				ctrlVals.Set("LS_group", strings.Join(items, " "))
-				ctrlVals.Set("LS_schema", chartTickFields)
-				ctrlVals.Set("LS_reqId", fmt.Sprintf("%s", subReq.requestID))
-				msg := []byte("control\r\n" + ctrlVals.Encode())
-				err := ls.wsConn.WriteMessage(websocket.TextMessage, msg)
-				if err != nil {
-					subReq.errChan <- err
-					if !ls.closeRequested.Load() {
-						ls.fatalError(err)
-					}
-					return
-				}
-
-				ls.chartTickSubscriptions = append(ls.chartTickSubscriptions, &subReq)
-				// Read loop should handle REQOK/SUBOK/ERROR
 			case subscription[MarketTick]:
-				ls.nextSubscriptionId++
-				requestID := rand.Int63()
-				var items = make([]string, len(subReq.items))
-				for i, epic := range subReq.items {
-					items[i] = fmt.Sprintf("MARKET:%s", epic)
-				}
-				subReq.requestID = fmt.Sprintf("%d", requestID)
-				subReq.subscriptionId = fmt.Sprintf("%d", ls.nextSubscriptionId)
-				subReq.lastStateByItem = make(map[string]MarketTick)
-				ctrlVals := url.Values{}
-				ctrlVals.Set("LS_op", "add")
-				ctrlVals.Set("LS_mode", "MERGE")
-				ctrlVals.Set("LS_snapshot", "true")
-				ctrlVals.Set("LS_subId", fmt.Sprintf("%s", subReq.subscriptionId))
-				ctrlVals.Set("LS_group", strings.Join(items, " "))
-				ctrlVals.Set("LS_schema", marketTickFields)
-				ctrlVals.Set("LS_reqId", fmt.Sprintf("%s", subReq.requestID))
-				msg := []byte("control\r\n" + ctrlVals.Encode())
-
-				err := ls.wsConn.WriteMessage(websocket.TextMessage, msg)
-				if err != nil {
-					subReq.errChan <- err
-					ls.lastError = err
-					if !ls.closeRequested.Load() {
-						ls.fatalError(err)
-					}
-					return
-				}
-				ls.marketSubscriptions = append(ls.marketSubscriptions, &subReq)
-				// Read loop should handle REQOK/SUBOK/ERROR
+				err = addSubscription(ls, &ls.marketSubscriptions, &subReq)
+			case subscription[ChartTick]:
+				err = addSubscription(ls, &ls.chartTickSubscriptions, &subReq)
 			case subscription[TradeUpdate]:
-				ls.nextSubscriptionId++
-				requestID := rand.Int63()
-				var items = make([]string, len(subReq.items))
-				for i, accountID := range subReq.items {
-					items[i] = fmt.Sprintf("TRADE:%s", accountID)
-				}
-				subReq.requestID = fmt.Sprintf("%d", requestID)
-				subReq.subscriptionId = fmt.Sprintf("%d", ls.nextSubscriptionId)
-				subReq.lastStateByItem = make(map[string]TradeUpdate)
-				ctrlVals := url.Values{}
-				ctrlVals.Set("LS_op", "add")
-				ctrlVals.Set("LS_mode", "DISTINCT")
-				ctrlVals.Set("LS_snapshot", "true")
-				ctrlVals.Set("LS_subId", fmt.Sprintf("%s", subReq.subscriptionId))
-				ctrlVals.Set("LS_group", strings.Join(items, " "))
-				ctrlVals.Set("LS_schema", tradeFields)
-				ctrlVals.Set("LS_reqId", fmt.Sprintf("%s", subReq.requestID))
-				msg := []byte("control\r\n" + ctrlVals.Encode())
-				err := ls.wsConn.WriteMessage(websocket.TextMessage, msg)
-				if err != nil {
-					subReq.errChan <- err
-					if !ls.closeRequested.Load() {
-						ls.fatalError(err)
-					}
-					return
-				}
-
-				ls.tradeSubscriptions = append(ls.tradeSubscriptions, &subReq)
-				// Read loop should handle REQOK/SUBOK/ERROR
+				err = addSubscription(ls, &ls.tradeSubscriptions, &subReq)
 			case subscription[ChartCandle]:
-				ls.nextSubscriptionId++
-				requestID := rand.Int63()
-				var items = make([]string, len(subReq.items))
-				for i, epic := range subReq.items {
-					items[i] = fmt.Sprintf("CHART:%s:%s", epic, subReq.scale)
-				}
-				subReq.requestID = fmt.Sprintf("%d", requestID)
-				subReq.subscriptionId = fmt.Sprintf("%d", ls.nextSubscriptionId)
-				subReq.lastStateByItem = make(map[string]ChartCandle)
-				ctrlVals := url.Values{}
-				ctrlVals.Set("LS_op", "add")
-				ctrlVals.Set("LS_mode", "MERGE")
-				ctrlVals.Set("LS_snapshot", "true")
-				ctrlVals.Set("LS_subId", fmt.Sprintf("%s", subReq.subscriptionId))
-				ctrlVals.Set("LS_group", strings.Join(items, " "))
-				ctrlVals.Set("LS_schema", chartCandleFields)
-				ctrlVals.Set("LS_reqId", fmt.Sprintf("%s", subReq.requestID))
-				msg := []byte("control\r\n" + ctrlVals.Encode())
-				err := ls.wsConn.WriteMessage(websocket.TextMessage, msg)
-				if err != nil {
-					subReq.errChan <- err
-					if !ls.closeRequested.Load() {
-						ls.fatalError(err)
-					}
-					return
-				}
-
-				ls.chartCandleSubscriptions = append(ls.chartCandleSubscriptions, &subReq)
-				// Read loop should handle REQOK/SUBOK/ERROR
+				err = addSubscription(ls, &ls.chartCandleSubscriptions, &subReq)
 			case unsubscription[MarketTick]:
-				sendUnsubscribeRequest(ls, subReq, ls.marketSubscriptions)
-				// reader will receive UNSUB
+				err = sendUnsubscribeRequest(ls, subReq, &ls.marketSubscriptions)
 			case unsubscription[ChartTick]:
-				sendUnsubscribeRequest(ls, subReq, ls.chartTickSubscriptions)
-				// reader will receive UNSUB
+				err = sendUnsubscribeRequest(ls, subReq, &ls.chartTickSubscriptions)
 			case unsubscription[TradeUpdate]:
-				sendUnsubscribeRequest(ls, subReq, ls.tradeSubscriptions)
-				// reader will receive UNSUB
+				err = sendUnsubscribeRequest(ls, subReq, &ls.tradeSubscriptions)
 			case unsubscription[ChartCandle]:
-				sendUnsubscribeRequest(ls, subReq, ls.chartCandleSubscriptions)
-				// reader will receive UNSUB
+				err = sendUnsubscribeRequest(ls, subReq, &ls.chartCandleSubscriptions)
 			default:
 				panic(fmt.Sprintf("unknown subscription request type %T", subReqI))
 			}
 		}
+		if err != nil {
+			return err
+		}
 	}
 }
 
-func (ls *LightStreamerConnection) readLoop() {
+func (ls *LightStreamerConnection) readLoop() error {
 	pprof.SetGoroutineLabels(pprof.WithLabels(context.Background(), pprof.Labels("func", "LightStreamerConnection.readLoop")))
-	for !ls.closeRequested.Load() {
-		_, msg, err := ls.wsConn.ReadMessage()
-		if err != nil {
-			if !ls.closeRequested.Load() {
-				ls.fatalError(err)
-			}
-			return
-		}
-
-		lines := strings.Split(string(msg), "\r\n")
-		for _, line := range lines {
-			csvResp := strings.SplitN(line, ",", 4)
-			switch csvResp[0] {
-			case "CONOK", "SERVNAME", "CLIENTIP", "PROBE", "CONF", "CONS", "EOS", "REQOK", "":
-				// Nothing to do here
-			case "REQERR":
-				ls.handleReqErr(csvResp)
-			case "SUBOK":
-				ls.handleSubOk(csvResp)
-			case "UNSUB":
-				ls.handleUnsubscribe(csvResp)
-			case "END":
-				ls.handleEnd(csvResp)
-			case "SYNC":
-				ls.handleSync(csvResp)
-			case "LOOP":
-				if !ls.closeRequested.Load() {
-					ls.fatalError(fmt.Errorf("server sent LOOP message"))
-				}
-			case "U":
-				ls.handleUpdate(csvResp)
-			default:
-				slog.Warn("unhandled lightstreamer message", "message", line)
-			}
+	for {
+		if err := ls.readMessage(); err != nil {
+			return err
 		}
 	}
+}
+
+func (ls *LightStreamerConnection) readMessage() error {
+	_, msg, err := ls.wsConn.ReadMessage()
+	if err != nil {
+		return err
+	}
+
+	lines := strings.Split(string(msg), "\r\n")
+	for _, line := range lines {
+		csvResp := strings.SplitN(line, ",", 4)
+		switch csvResp[0] {
+		case "CONOK", "SERVNAME", "CLIENTIP", "PROBE", "CONF", "CONS", "EOS", "REQOK", "":
+			// Nothing to do here
+		case "REQERR":
+			ls.handleReqErr(csvResp)
+		case "SUBOK":
+			ls.handleSubOk(csvResp)
+		case "UNSUB":
+			ls.handleUnsubscribe(csvResp)
+		case "END":
+			ls.handleEnd(csvResp)
+		case "SYNC":
+			ls.handleSync(csvResp)
+		case "LOOP":
+			return fmt.Errorf("server sent LOOP message")
+		case "U":
+			ls.handleUpdate(csvResp)
+		default:
+			slog.Warn("unhandled lightstreamer message", "message", line)
+		}
+	}
+	return nil
 }
 
 func (ls *LightStreamerConnection) handleUpdate(args []string) {
@@ -728,7 +674,7 @@ func (ls *LightStreamerConnection) handleUpdate(args []string) {
 		return
 	}
 	itemIdIndex--
-	for _, sub := range ls.marketSubscriptions {
+	for _, sub := range snapshot(ls, &ls.marketSubscriptions) {
 		if sub.subscriptionId == subID {
 			if itemIdIndex < 0 || itemIdIndex >= len(sub.items) {
 				slog.Error("epic index out of range", "index", itemIdIndex)
@@ -745,13 +691,13 @@ func (ls *LightStreamerConnection) handleUpdate(args []string) {
 				slog.Error("failed to parse update", "update", args[3], "error", err)
 				return
 			}
-			sub.channel <- marketTick
+			deliver(ls, sub, marketTick)
 			sub.lastStateByItem[epic] = marketTick
 			return
 		}
 	}
 
-	for _, sub := range ls.chartTickSubscriptions {
+	for _, sub := range snapshot(ls, &ls.chartTickSubscriptions) {
 		if sub.subscriptionId == subID {
 			if itemIdIndex < 0 || itemIdIndex >= len(sub.items) {
 				slog.Error("epic index out of range", "index", itemIdIndex)
@@ -768,13 +714,13 @@ func (ls *LightStreamerConnection) handleUpdate(args []string) {
 				slog.Error("failed to parse update", "update", args[3], "error", err)
 				return
 			}
-			sub.channel <- chartTick
+			deliver(ls, sub, chartTick)
 			sub.lastStateByItem[epic] = chartTick
 			return
 		}
 	}
 
-	for _, sub := range ls.chartCandleSubscriptions {
+	for _, sub := range snapshot(ls, &ls.chartCandleSubscriptions) {
 		if sub.subscriptionId == subID {
 			if itemIdIndex < 0 || itemIdIndex >= len(sub.items) {
 				slog.Error("epic index out of range", "index", itemIdIndex)
@@ -792,13 +738,13 @@ func (ls *LightStreamerConnection) handleUpdate(args []string) {
 				slog.Error("failed to parse update", "update", args[3], "error", err)
 				return
 			}
-			sub.channel <- chartCandle
+			deliver(ls, sub, chartCandle)
 			sub.lastStateByItem[epic] = chartCandle
 			return
 		}
 	}
 
-	for _, sub := range ls.tradeSubscriptions {
+	for _, sub := range snapshot(ls, &ls.tradeSubscriptions) {
 		if sub.subscriptionId == subID {
 			if itemIdIndex < 0 || itemIdIndex >= len(sub.items) {
 				slog.Error("account ID index out of range", "index", itemIdIndex)
@@ -815,7 +761,7 @@ func (ls *LightStreamerConnection) handleUpdate(args []string) {
 				slog.Error("failed to parse update", "update", args[3], "error", err)
 				return
 			}
-			sub.channel <- tradeUpdate
+			deliver(ls, sub, tradeUpdate)
 			sub.lastStateByItem[accountID] = tradeUpdate
 			return
 		}
@@ -872,49 +818,190 @@ func (ls *LightStreamerConnection) handleReqErr(args []string) {
 		slog.Warn("malformed lightstreamer message", "type", "REQERR", "want_fields", 4, "args", args)
 		return
 	}
-	handleReqErr(args, ls.marketSubscriptions)
-	handleReqErr(args, ls.chartTickSubscriptions)
-	handleReqErr(args, ls.tradeSubscriptions)
-	handleReqErr(args, ls.chartCandleSubscriptions)
+	handleReqErr(ls, args, &ls.marketSubscriptions)
+	handleReqErr(ls, args, &ls.chartTickSubscriptions)
+	handleReqErr(ls, args, &ls.tradeSubscriptions)
+	handleReqErr(ls, args, &ls.chartCandleSubscriptions)
 }
 
-func handleReqErr[T MarketTick | ChartTick | ChartCandle | TradeUpdate](args []string, subs []*subscription[T]) {
-	reqID := args[1]
-	for _, sub := range subs {
-		if sub.requestID == reqID {
-			select {
-			case sub.errChan <- fmt.Errorf("request error: code: %s, message: %s", args[2], args[3]):
+func handleReqErr[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightStreamerConnection, args []string, subs *[]*subscription[T]) {
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	for _, sub := range *subs {
+		if sub.requestID != args[1] || sub.errChan == nil {
+			continue
+		}
+		sub.reply(fmt.Errorf("request error: code: %s, message: %s", args[2], args[3]))
+		sub.unsubscribing = false
+		if !sub.established {
+			removeSubscription(subs, sub)
+		}
+		return
+	}
+}
+
+func sendUnsubscribeRequest[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightStreamerConnection, unSubReq unsubscription[T], subs *[]*subscription[T]) error {
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	for _, sub := range *subs {
+		if sub.channel != unSubReq.channel {
+			continue
+		}
+		if sub.errChan != nil {
+			unSubReq.errChan <- fmt.Errorf("another request for this subscription is pending")
+			return nil
+		}
+		sub.errChan = unSubReq.errChan
+		sub.unsubscribing = true
+		sub.requestID = fmt.Sprintf("%d", rand.Int63())
+		ctrlVals := url.Values{}
+		ctrlVals.Set("LS_op", "delete")
+		ctrlVals.Set("LS_subId", sub.subscriptionId)
+		ctrlVals.Set("LS_reqId", sub.requestID)
+		return ls.wsConn.WriteMessage(websocket.TextMessage, []byte("control\r\n"+ctrlVals.Encode()))
+	}
+	unSubReq.errChan <- fmt.Errorf("market subscription not found")
+	return nil
+}
+
+func addSubscription[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightStreamerConnection, subs *[]*subscription[T], sub *subscription[T]) error {
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	*subs = append(*subs, sub)
+	return sendSubscribeRequest(ls, sub)
+}
+
+func sendSubscribeRequest[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightStreamerConnection, sub *subscription[T]) error {
+	var mode, itemFormat, schema string
+	switch any(sub).(type) {
+	case *subscription[MarketTick]:
+		mode, itemFormat, schema = "MERGE", "MARKET:%s", marketTickFields
+	case *subscription[ChartTick]:
+		mode, itemFormat, schema = "DISTINCT", "CHART:%s:TICK", chartTickFields
+	case *subscription[TradeUpdate]:
+		mode, itemFormat, schema = "DISTINCT", "TRADE:%s", tradeFields
+	case *subscription[ChartCandle]:
+		mode, itemFormat, schema = "MERGE", "CHART:%s:"+sub.scale, chartCandleFields
+	}
+	items := make([]string, len(sub.items))
+	for i, item := range sub.items {
+		items[i] = fmt.Sprintf(itemFormat, item)
+	}
+
+	ls.nextSubscriptionId++
+	sub.subscriptionId = fmt.Sprintf("%d", ls.nextSubscriptionId)
+	sub.requestID = fmt.Sprintf("%d", rand.Int63())
+	sub.lastStateByItem = make(map[string]T)
+
+	ctrlVals := url.Values{}
+	ctrlVals.Set("LS_op", "add")
+	ctrlVals.Set("LS_mode", mode)
+	ctrlVals.Set("LS_snapshot", "true")
+	ctrlVals.Set("LS_subId", sub.subscriptionId)
+	ctrlVals.Set("LS_group", strings.Join(items, " "))
+	ctrlVals.Set("LS_schema", schema)
+	ctrlVals.Set("LS_reqId", sub.requestID)
+	return ls.wsConn.WriteMessage(websocket.TextMessage, []byte("control\r\n"+ctrlVals.Encode()))
+}
+
+func (ls *LightStreamerConnection) resubscribeAll() error {
+	return errors.Join(
+		resubscribe(ls, &ls.marketSubscriptions),
+		resubscribe(ls, &ls.chartTickSubscriptions),
+		resubscribe(ls, &ls.tradeSubscriptions),
+		resubscribe(ls, &ls.chartCandleSubscriptions),
+	)
+}
+
+// resubscribe recreates subs on a new session, reusing their channels.
+// It reads from the socket itself, so the read loop must not be running.
+func resubscribe[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightStreamerConnection, subs *[]*subscription[T]) error {
+	for _, sub := range snapshot(ls, subs) {
+		errChan := make(chan error, 1)
+		ls.mu.Lock()
+		sub.errChan = errChan
+		err := sendSubscribeRequest(ls, sub)
+		ls.mu.Unlock()
+		if err != nil {
+			return err
+		}
+		for len(errChan) == 0 {
+			if err := ls.wsConn.SetReadDeadline(time.Now().Add(time.Second * 60)); err != nil {
+				return err
 			}
-			break
+			if err := ls.readMessage(); err != nil {
+				return err
+			}
+		}
+		if err := <-errChan; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (ls *LightStreamerConnection) settlePendingRequests(err error) {
+	settlePending(ls, &ls.marketSubscriptions, err)
+	settlePending(ls, &ls.chartTickSubscriptions, err)
+	settlePending(ls, &ls.tradeSubscriptions, err)
+	settlePending(ls, &ls.chartCandleSubscriptions, err)
+}
+
+// settlePending answers requests that the lost session can no longer answer.
+func settlePending[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightStreamerConnection, subs *[]*subscription[T], err error) {
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	for _, sub := range *subs {
+		switch {
+		case sub.unsubscribing:
+			removeSubscription(subs, sub)
+			close(sub.channel)
+			sub.reply(nil)
+		case !sub.established:
+			removeSubscription(subs, sub)
+			sub.reply(fmt.Errorf("connection lost while subscribing: %w", err))
 		}
 	}
 }
 
-func sendUnsubscribeRequest[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightStreamerConnection, unSubReq unsubscription[T], subs []*subscription[T]) {
-	found := false
-	for _, sub := range subs {
-		if sub.channel == unSubReq.channel {
-			found = true
-			ctrlVals := url.Values{}
-			sub.errChan = unSubReq.errChan
-			ctrlVals.Set("LS_op", "delete")
-			ctrlVals.Set("LS_subId", fmt.Sprintf("%s", sub.subscriptionId))
-			ctrlVals.Set("LS_reqId", fmt.Sprintf("%d", rand.Int63()))
-			msg := []byte("control\r\n" + ctrlVals.Encode())
+func (ls *LightStreamerConnection) closeSubscriptions() {
+	closeAll(ls, &ls.marketSubscriptions)
+	closeAll(ls, &ls.chartTickSubscriptions)
+	closeAll(ls, &ls.tradeSubscriptions)
+	closeAll(ls, &ls.chartCandleSubscriptions)
+}
 
-			err := ls.wsConn.WriteMessage(websocket.TextMessage, msg)
-			if err != nil {
-				unSubReq.errChan <- err
-				ls.lastError = err
-				if !ls.closeRequested.Load() {
-					ls.fatalError(err)
-				}
-			}
-			break
-		}
+func closeAll[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightStreamerConnection, subs *[]*subscription[T]) {
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	for _, sub := range *subs {
+		close(sub.channel)
 	}
-	if !found {
-		unSubReq.errChan <- fmt.Errorf("market subscription not found")
+	*subs = nil
+}
+
+func (sub *subscription[T]) reply(err error) {
+	if sub.errChan != nil {
+		sub.errChan <- err
+		sub.errChan = nil
+	}
+}
+
+// removeSubscription copies the list so that snapshots stay valid.
+func removeSubscription[T MarketTick | ChartTick | ChartCandle | TradeUpdate](subs *[]*subscription[T], sub *subscription[T]) {
+	*subs = slices.DeleteFunc(slices.Clone(*subs), func(s *subscription[T]) bool { return s == sub })
+}
+
+func snapshot[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightStreamerConnection, subs *[]*subscription[T]) []*subscription[T] {
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	return *subs
+}
+
+func deliver[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightStreamerConnection, sub *subscription[T], update T) {
+	select {
+	case sub.channel <- update:
+	case <-ls.ctx.Done():
 	}
 }
 
@@ -925,36 +1012,20 @@ func (ls *LightStreamerConnection) handleSubOk(args []string) {
 	}
 
 	subID := args[1]
-	for _, sub := range ls.marketSubscriptions {
-		if sub.subscriptionId == subID {
-			select {
-			case sub.errChan <- nil:
-			}
-			break
-		}
-	}
-	for _, sub := range ls.chartTickSubscriptions {
-		if sub.subscriptionId == subID {
-			select {
-			case sub.errChan <- nil:
-			}
-			break
-		}
-	}
-	for _, sub := range ls.tradeSubscriptions {
-		if sub.subscriptionId == subID {
-			select {
-			case sub.errChan <- nil:
-			}
-			break
-		}
-	}
-	for _, sub := range ls.chartCandleSubscriptions {
-		if sub.subscriptionId == subID {
-			select {
-			case sub.errChan <- nil:
-			}
-			break
+	handleSubOk(ls, subID, &ls.marketSubscriptions)
+	handleSubOk(ls, subID, &ls.chartTickSubscriptions)
+	handleSubOk(ls, subID, &ls.tradeSubscriptions)
+	handleSubOk(ls, subID, &ls.chartCandleSubscriptions)
+}
+
+func handleSubOk[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightStreamerConnection, subID string, subs *[]*subscription[T]) {
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	for _, sub := range *subs {
+		if sub.subscriptionId == subID && !sub.unsubscribing {
+			sub.established = true
+			sub.reply(nil)
+			return
 		}
 	}
 }
@@ -966,28 +1037,22 @@ func (ls *LightStreamerConnection) handleUnsubscribe(args []string) {
 	}
 
 	subID := args[1]
-	handleUnsubscribe(subID, &ls.marketSubscriptions)
-	handleUnsubscribe(subID, &ls.chartTickSubscriptions)
-	handleUnsubscribe(subID, &ls.tradeSubscriptions)
-	handleUnsubscribe(subID, &ls.chartCandleSubscriptions)
+	handleUnsubscribe(ls, subID, &ls.marketSubscriptions)
+	handleUnsubscribe(ls, subID, &ls.chartTickSubscriptions)
+	handleUnsubscribe(ls, subID, &ls.tradeSubscriptions)
+	handleUnsubscribe(ls, subID, &ls.chartCandleSubscriptions)
 }
 
-func handleUnsubscribe[T MarketTick | ChartTick | ChartCandle | TradeUpdate](subID string, subs *[]*subscription[T]) {
-	var foundIndex int
-	var found bool
-	for i, sub := range *subs {
+func handleUnsubscribe[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightStreamerConnection, subID string, subs *[]*subscription[T]) {
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	for _, sub := range *subs {
 		if sub.subscriptionId == subID {
-			found = true
-			foundIndex = i
-			select {
-			case sub.errChan <- nil:
-				close(sub.channel)
-			}
-			break
+			removeSubscription(subs, sub)
+			close(sub.channel)
+			sub.reply(nil)
+			return
 		}
-	}
-	if found {
-		*subs = append((*subs)[:foundIndex], (*subs)[foundIndex+1:]...)
 	}
 }
 
@@ -1019,61 +1084,8 @@ func (ls *LightStreamerConnection) handleEnd(args []string) {
 	}
 }
 
-func (ls *LightStreamerConnection) fatalError(err error) {
-	ls.lastError = err
-
-	slog.Error("lightstreamer connection error, recreating subscriptions", "error", err)
-	err = retryWithBackoff(ls.ctx, func() error {
-		lsNew, err := ls.ig.NewLightStreamerConnection(ls.ctx)
-		if err != nil {
-			return err
-		}
-		// Reuse the old subscription requests so the channels are re-used
-		for _, ms := range ls.marketSubscriptions {
-			_, err = subscribe(lsNew, lsNew.ctx, *ms)
-			if err != nil {
-				_ = lsNew.Close()
-				return err
-			}
-		}
-
-		for _, cs := range ls.chartTickSubscriptions {
-			_, err = subscribe(lsNew, lsNew.ctx, *cs)
-			if err != nil {
-				_ = lsNew.Close()
-				return err
-			}
-		}
-		for _, ts := range ls.tradeSubscriptions {
-			_, err = subscribe(lsNew, lsNew.ctx, *ts)
-			if err != nil {
-				_ = lsNew.Close()
-				return err
-			}
-		}
-		for _, cs := range ls.chartCandleSubscriptions {
-			_, err = subscribe(lsNew, lsNew.ctx, *cs)
-			if err != nil {
-				_ = lsNew.Close()
-				return err
-			}
-		}
-		ls.closeRequested.Store(true)
-		ls.cancelFunc()
-		_ = ls.wsConn.Close()
-
-		*ls = *lsNew
-		return nil
-	}, func(err error, duration time.Duration) {
-		slog.Warn("lightstreamer reconnect failed, retrying", "retry_in", duration, "error", err)
-	})
-	if err != nil {
-		slog.Error("lightstreamer reconnect aborted", "error", err)
-	}
-}
-
 func (ls *LightStreamerConnection) SubscribeTradeUpdates(ctx context.Context, bufferSize int, accounts ...string) (<-chan TradeUpdate, error) {
-	if ls.closeRequested.Load() {
+	if ls.ctx.Err() != nil {
 		return nil, fmt.Errorf("cannot subscribe using a closed lightstreamer connection")
 	}
 
@@ -1085,7 +1097,7 @@ func (ls *LightStreamerConnection) UnsubscribeTradeUpdates(tickChan <-chan Trade
 }
 
 func (ls *LightStreamerConnection) SubscribeChartTicks(ctx context.Context, bufferSize int, epics ...string) (<-chan ChartTick, error) {
-	if ls.closeRequested.Load() {
+	if ls.ctx.Err() != nil {
 		return nil, fmt.Errorf("cannot subscribe using a closed lightstreamer connection")
 	}
 	return subscribe(ls, ctx, makeNewSubscription[ChartTick](epics, bufferSize))
@@ -1096,7 +1108,7 @@ func (ls *LightStreamerConnection) UnsubscribeChartTicks(tickChan <-chan ChartTi
 }
 
 func (ls *LightStreamerConnection) SubscribeMarkets(ctx context.Context, bufferSize int, epics ...string) (<-chan MarketTick, error) {
-	if ls.closeRequested.Load() {
+	if ls.ctx.Err() != nil {
 		return nil, fmt.Errorf("cannot subscribe using a closed lightstreamer connection")
 	}
 
@@ -1108,7 +1120,7 @@ func (ls *LightStreamerConnection) UnsubscribeMarkets(tickChan <-chan MarketTick
 }
 
 func (ls *LightStreamerConnection) SubscribeChartCandles(ctx context.Context, bufferSize int, scale string, epics ...string) (<-chan ChartCandle, error) {
-	if ls.closeRequested.Load() {
+	if ls.ctx.Err() != nil {
 		return nil, fmt.Errorf("cannot subscribe using a closed lightstreamer connection")
 	}
 
@@ -1142,54 +1154,41 @@ func subscribe[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightSt
 			return subReq.channel, nil
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		case <-ls.ctx.Done():
+			return nil, errConnectionClosed
 		}
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	case <-ls.ctx.Done():
+		return nil, errConnectionClosed
 	}
 }
 
 func unsubscribe[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightStreamerConnection, tickChan <-chan T) error {
-	if ls.closeRequested.Load() {
+	if ls.ctx.Err() != nil {
 		return fmt.Errorf("cannot unsubscribe using a closed lightstreamer connection")
 	}
 	unsubReq := unsubscription[T]{
 		channel: tickChan,
-		errChan: make(chan error),
+		errChan: make(chan error, 1),
 	}
-	ls.subscriptionReqChan <- unsubReq
-	return <-unsubReq.errChan
+	select {
+	case ls.subscriptionReqChan <- unsubReq:
+	case <-ls.ctx.Done():
+		return errConnectionClosed
+	}
+	select {
+	case err := <-unsubReq.errChan:
+		return err
+	case <-ls.ctx.Done():
+		return errConnectionClosed
+	}
 }
 
+// Close ends the connection and closes all subscription channels.
 func (ls *LightStreamerConnection) Close() error {
-	ls.closeRequested.Store(true)
 	ls.cancelFunc()
-
-	defer func() {
-		for _, sub := range ls.marketSubscriptions {
-			close(sub.channel)
-		}
-		for _, sub := range ls.chartTickSubscriptions {
-			close(sub.channel)
-		}
-		for _, sub := range ls.chartCandleSubscriptions {
-			close(sub.channel)
-		}
-		ls.chartTickSubscriptions = nil
-		ls.marketSubscriptions = nil
-		ls.chartCandleSubscriptions = nil
-	}()
-
-	err := ls.wsConn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseGoingAway, ""), time.Time{})
-
-	if err != nil {
-		return err
-	}
-	err = ls.wsConn.Close()
-
-	if err != nil {
-		return err
-	}
-
+	<-ls.done
 	return nil
 }
 
