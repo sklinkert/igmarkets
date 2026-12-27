@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/rand"
 	"net/http"
 	"net/url"
@@ -17,9 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/cenkalti/backoff/v4"
 	"github.com/gorilla/websocket"
-	log "github.com/sirupsen/logrus"
 )
 
 type LightStreamerConnection struct {
@@ -241,7 +240,7 @@ func init() {
 				if !ok || now.Sub(times.fetchTime).Seconds() > 3600 {
 					priceResp, err := ls.ig.GetPriceHistory(ls.ctx, epic, "SECOND", 1, time.Time{}, time.Time{})
 					if err != nil || len(priceResp.Prices) != 1 {
-						log.Printf("failed to fetch price history for epic '%s' - received ambiguous time %s but could not determine date: %v\n", epic, s, err)
+						slog.Error("failed to fetch price history, cannot determine date of ambiguous time", "epic", epic, "time", s, "error", err)
 						times.priceTime = time.Time{}
 					} else {
 						times.priceTime = priceResp.Prices[0].SnapshotTimeUTCParsed
@@ -710,7 +709,7 @@ func (ls *LightStreamerConnection) readLoop() {
 			case "U":
 				ls.handleUpdate(csvResp)
 			default:
-				log.Printf("WARNING - unhandled lightstreamer message: %s\n", line)
+				slog.Warn("unhandled lightstreamer message", "message", line)
 			}
 		}
 	}
@@ -718,21 +717,21 @@ func (ls *LightStreamerConnection) readLoop() {
 
 func (ls *LightStreamerConnection) handleUpdate(args []string) {
 	if len(args) != 4 {
-		log.Printf("expected 4 fields in update message, got %d: %s\n", len(args), args)
+		slog.Warn("malformed lightstreamer message", "type", "U", "want_fields", 4, "args", args)
 		return
 	}
 	subID := args[1]
 
 	itemIdIndex, err := strconv.Atoi(args[2])
 	if err != nil {
-		log.Printf("error parsing item index: %v\n", err)
+		slog.Error("failed to parse item index", "error", err)
 		return
 	}
 	itemIdIndex--
 	for _, sub := range ls.marketSubscriptions {
 		if sub.subscriptionId == subID {
 			if itemIdIndex < 0 || itemIdIndex >= len(sub.items) {
-				log.Printf("epic index %d out of range\n", itemIdIndex)
+				slog.Error("epic index out of range", "index", itemIdIndex)
 				return
 			}
 			epic := sub.items[itemIdIndex]
@@ -743,7 +742,7 @@ func (ls *LightStreamerConnection) handleUpdate(args []string) {
 			marketTick.RawUpdate = args[3]
 			err = parseUpdate(ls, args[3], "Epic", reflect.ValueOf(&marketTick))
 			if err != nil {
-				log.Printf("failed to parse update %s: %s\n", args[3], err)
+				slog.Error("failed to parse update", "update", args[3], "error", err)
 				return
 			}
 			sub.channel <- marketTick
@@ -755,7 +754,7 @@ func (ls *LightStreamerConnection) handleUpdate(args []string) {
 	for _, sub := range ls.chartTickSubscriptions {
 		if sub.subscriptionId == subID {
 			if itemIdIndex < 0 || itemIdIndex >= len(sub.items) {
-				log.Printf("epic index %d out of range\n", itemIdIndex)
+				slog.Error("epic index out of range", "index", itemIdIndex)
 				return
 			}
 			epic := sub.items[itemIdIndex]
@@ -766,7 +765,7 @@ func (ls *LightStreamerConnection) handleUpdate(args []string) {
 			chartTick.RawUpdate = args[3]
 			err = parseUpdate(ls, args[3], "Epic", reflect.ValueOf(&chartTick))
 			if err != nil {
-				log.Printf("failed to parse update %s: %s\n", args[3], err)
+				slog.Error("failed to parse update", "update", args[3], "error", err)
 				return
 			}
 			sub.channel <- chartTick
@@ -778,7 +777,7 @@ func (ls *LightStreamerConnection) handleUpdate(args []string) {
 	for _, sub := range ls.chartCandleSubscriptions {
 		if sub.subscriptionId == subID {
 			if itemIdIndex < 0 || itemIdIndex >= len(sub.items) {
-				log.Printf("epic index %d out of range\n", itemIdIndex)
+				slog.Error("epic index out of range", "index", itemIdIndex)
 				return
 			}
 			epic := sub.items[itemIdIndex]
@@ -790,7 +789,7 @@ func (ls *LightStreamerConnection) handleUpdate(args []string) {
 			chartCandle.Scale = sub.scale
 			err = parseUpdate(ls, args[3], "Epic", reflect.ValueOf(&chartCandle))
 			if err != nil {
-				log.Printf("failed to parse update %s: %s\n", args[3], err)
+				slog.Error("failed to parse update", "update", args[3], "error", err)
 				return
 			}
 			sub.channel <- chartCandle
@@ -802,7 +801,7 @@ func (ls *LightStreamerConnection) handleUpdate(args []string) {
 	for _, sub := range ls.tradeSubscriptions {
 		if sub.subscriptionId == subID {
 			if itemIdIndex < 0 || itemIdIndex >= len(sub.items) {
-				log.Printf("account ID index %d out of range\n", itemIdIndex)
+				slog.Error("account ID index out of range", "index", itemIdIndex)
 				return
 			}
 			accountID := sub.items[itemIdIndex]
@@ -813,7 +812,7 @@ func (ls *LightStreamerConnection) handleUpdate(args []string) {
 			tradeUpdate.RawUpdate = args[3]
 			err = parseUpdate(ls, args[3], "AccountID", reflect.ValueOf(&tradeUpdate))
 			if err != nil {
-				log.Printf("failed to parse update %s: %s\n", args[3], err)
+				slog.Error("failed to parse update", "update", args[3], "error", err)
 				return
 			}
 			sub.channel <- tradeUpdate
@@ -870,7 +869,7 @@ func parseUpdate(ls *LightStreamerConnection, update string, itemIDField string,
 
 func (ls *LightStreamerConnection) handleReqErr(args []string) {
 	if len(args) != 4 {
-		log.Printf("expected 4 fields in REQERR message, got: %s\n", args)
+		slog.Warn("malformed lightstreamer message", "type", "REQERR", "want_fields", 4, "args", args)
 		return
 	}
 	handleReqErr(args, ls.marketSubscriptions)
@@ -921,7 +920,7 @@ func sendUnsubscribeRequest[T MarketTick | ChartTick | ChartCandle | TradeUpdate
 
 func (ls *LightStreamerConnection) handleSubOk(args []string) {
 	if len(args) != 4 {
-		log.Printf("expected 4 fields in SUBOK message, got: %s\n", args)
+		slog.Warn("malformed lightstreamer message", "type", "SUBOK", "want_fields", 4, "args", args)
 		return
 	}
 
@@ -962,7 +961,7 @@ func (ls *LightStreamerConnection) handleSubOk(args []string) {
 
 func (ls *LightStreamerConnection) handleUnsubscribe(args []string) {
 	if len(args) != 2 {
-		log.Printf("expected 2 fields in UNSUB message, got: %s\n", args)
+		slog.Warn("malformed lightstreamer message", "type", "UNSUB", "want_fields", 2, "args", args)
 		return
 	}
 
@@ -995,40 +994,36 @@ func handleUnsubscribe[T MarketTick | ChartTick | ChartCandle | TradeUpdate](sub
 func (ls *LightStreamerConnection) handleSync(args []string) {
 	const maxClientLagSeconds = 2.0
 	if len(args) != 2 {
-		log.Printf("expected 2 fields in SYNC message, got: %s\n", args)
+		slog.Warn("malformed lightstreamer message", "type", "SYNC", "want_fields", 2, "args", args)
 		return
 	}
 	seconds, err := strconv.ParseFloat(args[1], 64)
 	if err != nil {
-		log.Printf("failed to parse seconds from SYNC message (%s): %s\n", args, err)
+		slog.Error("failed to parse seconds from SYNC message", "args", args, "error", err)
 		return
 	}
 	clientDuration := time.Now().Sub(ls.sessionBindTime)
 
 	if clientDuration.Seconds()-seconds > maxClientLagSeconds {
-		log.Printf("WARNING - lightstreamer client detected drift of %f seconds\n", clientDuration.Seconds()-seconds)
+		slog.Warn("lightstreamer client detected drift", "seconds", clientDuration.Seconds()-seconds)
 	}
 }
 
 func (ls *LightStreamerConnection) handleEnd(args []string) {
 	if len(args) != 3 {
-		log.Printf("expected 2 fields in END message, got: %s\n", args)
+		slog.Warn("malformed lightstreamer message", "type", "END", "want_fields", 3, "args", args)
 		return
 	}
 	if args[1] != "40" {
-		log.Printf("unexpected cause code %s in END message: %s\n", args[1], args[2])
+		slog.Warn("unexpected cause code in END message", "code", args[1], "message", args[2])
 	}
 }
 
 func (ls *LightStreamerConnection) fatalError(err error) {
 	ls.lastError = err
 
-	log.Printf("lightstreamer encountered connection error - recreating subscriptions: %s\n", err)
-	expBackoff := backoff.NewExponentialBackOff()
-	expBackoff.MaxElapsedTime = 0
-	expBackoff.MaxInterval = 10 * time.Second
-	backOff := backoff.WithContext(expBackoff, ls.ctx)
-	err = backoff.RetryNotify(func() error {
+	slog.Error("lightstreamer connection error, recreating subscriptions", "error", err)
+	err = retryWithBackoff(ls.ctx, func() error {
 		lsNew, err := ls.ig.NewLightStreamerConnection(ls.ctx)
 		if err != nil {
 			return err
@@ -1069,11 +1064,11 @@ func (ls *LightStreamerConnection) fatalError(err error) {
 
 		*ls = *lsNew
 		return nil
-	}, backOff, func(err error, duration time.Duration) {
-		log.Printf("lightstreamer encountered connection error (retrying in %s): %s\n", duration, err)
+	}, func(err error, duration time.Duration) {
+		slog.Warn("lightstreamer reconnect failed, retrying", "retry_in", duration, "error", err)
 	})
 	if err != nil {
-		log.Printf("lightstreamer encountered fatal error")
+		slog.Error("lightstreamer reconnect aborted", "error", err)
 	}
 }
 

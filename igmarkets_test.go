@@ -1,11 +1,9 @@
 package igmarkets
 
-import (
-	"github.com/AMekss/assert"
-	"testing"
-)
+import "testing"
 
 func TestNew(t *testing.T) {
-	igm := New(DemoAPIURL, "", "", "", "")
-	assert.False(t, igm == nil)
+	if New(DemoAPIURL, "", "", "", "") == nil {
+		t.Fatal("New returned nil")
+	}
 }
