@@ -4,7 +4,6 @@ on:
   push:
     branches: [ master ]
   pull_request:
-    branches: [ master ]
 
 jobs:
 
@@ -25,4 +24,11 @@ jobs:
       run: go vet ./...
 
     - name: Test
-      run: go test -race -v ./...
+      run: go test -race -v -coverprofile=coverage.out ./...
+
+    - name: Coverage of at least 90%, without examples
+      run: |
+        grep -v /examples/ coverage.out > library.out
+        total=$(go tool cover -func=library.out | awk '/^total:/ {print $3+0}')
+        echo "Coverage: ${total}%"
+        awk -v total="$total" 'BEGIN { exit !(total >= 90) }'

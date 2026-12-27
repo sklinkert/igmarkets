@@ -21,6 +21,9 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+// maxPendingUpdates is how many price updates are kept for a slow consumer, on top of its buffer.
+const maxPendingUpdates = 10_000
+
 var errConnectionClosed = errors.New("lightstreamer connection closed")
 
 type LightStreamerConnection struct {
@@ -39,8 +42,14 @@ type LightStreamerConnection struct {
 	chartTickSubscriptions   []*subscription[ChartTick]
 	chartCandleSubscriptions []*subscription[ChartCandle]
 	tradeSubscriptions       []*subscription[TradeUpdate]
-	priceTimestampsByEpic    map[string]struct{ fetchTime, priceTime time.Time }
+	lastPriceTimes           map[string]priceTimeLookup
 	subscriptionReqChan      chan interface{}
+}
+
+type priceTimeLookup struct {
+	time    time.Time
+	err     error
+	expires time.Time
 }
 
 type subscription[T MarketTick | ChartTick | ChartCandle | TradeUpdate] struct {
@@ -53,7 +62,8 @@ type subscription[T MarketTick | ChartTick | ChartCandle | TradeUpdate] struct {
 	errChan         chan error // set while a reply from the server is pending
 	established     bool
 	unsubscribing   bool
-	stopped         chan struct{} // closed once the consumer wants no more updates
+	queue           chan T // read loop -> forwardUpdates -> channel
+	stopped         chan struct{}
 }
 
 type unsubscription[T MarketTick | ChartTick | ChartCandle | TradeUpdate] struct {
@@ -240,24 +250,17 @@ func init() {
 			}
 			if parsedTime.Sub(now).Seconds() > 10 || parsedTime.Sub(now).Seconds() < -3600 {
 				// Probably a time from when the market closed, check the date of the last reported price
-				// TODO - check whether we fetched the last price recently, and reuse it, otherwise fetch it again
-				times, ok := ls.priceTimestampsByEpic[epic]
-				if !ok || now.Sub(times.fetchTime).Seconds() > 3600 {
-					priceResp, err := ls.ig.GetPriceHistory(ls.ctx, epic, "SECOND", 1, time.Time{}, time.Time{})
-					if err != nil || len(priceResp.Prices) != 1 {
-						slog.Error("failed to fetch price history, cannot determine date of ambiguous time", "epic", epic, "time", s, "error", err)
-						times.priceTime = time.Time{}
-					} else {
-						times.priceTime = priceResp.Prices[0].SnapshotTimeUTCParsed
-						times.fetchTime = now
-						ls.priceTimestampsByEpic[epic] = times
-					}
-				}
-				parsedTime, err = time.ParseInLocation("2006-1-2 15:04:05", fmt.Sprintf("%04d-%d-%d %s",
-					times.priceTime.Year(), times.priceTime.Month(), times.priceTime.Day(), s), timeZone)
+				priceTime, err := ls.lastPriceTime(epic, now)
 				if err != nil {
-					return reflect.Value{}, err
+					slog.Warn("cannot look up date of old price, assuming the last 24 hours", "epic", epic, "time", s, "error", err)
+					if parsedTime.After(now) {
+						parsedTime = parsedTime.AddDate(0, 0, -1)
+					}
+					return reflect.ValueOf(parsedTime), nil
 				}
+				priceTime = priceTime.In(timeZone)
+				parsedTime = time.Date(priceTime.Year(), priceTime.Month(), priceTime.Day(),
+					parsedTime.Hour(), parsedTime.Minute(), parsedTime.Second(), 0, timeZone)
 			}
 
 			return reflect.ValueOf(parsedTime), nil
@@ -351,13 +354,16 @@ func init() {
 
 // NewLightStreamerConnection opens a streaming connection that reconnects on errors.
 // It lives until Close is called or ctx is done, then all subscription channels are closed.
+//
+// Slow consumers do not delay other subscriptions. Price updates queue up to a limit, then the
+// oldest are dropped. Trade updates are never dropped.
 func (ig *IGMarkets) NewLightStreamerConnection(ctx context.Context) (*LightStreamerConnection, error) {
 	ls := &LightStreamerConnection{
-		ig:                    ig,
-		nextSubscriptionId:    1,
-		done:                  make(chan struct{}),
-		subscriptionReqChan:   make(chan interface{}),
-		priceTimestampsByEpic: make(map[string]struct{ fetchTime, priceTime time.Time }),
+		ig:                  ig,
+		nextSubscriptionId:  1,
+		done:                make(chan struct{}),
+		subscriptionReqChan: make(chan interface{}),
+		lastPriceTimes:      make(map[string]priceTimeLookup),
 	}
 	ls.ctx, ls.cancelFunc = context.WithCancel(ctx)
 
@@ -692,7 +698,7 @@ func (ls *LightStreamerConnection) handleUpdate(args []string) {
 				slog.Error("failed to parse update", "update", args[3], "error", err)
 				return
 			}
-			deliver(ls, sub, marketTick)
+			deliver(sub, marketTick)
 			sub.lastStateByItem[epic] = marketTick
 			return
 		}
@@ -715,7 +721,7 @@ func (ls *LightStreamerConnection) handleUpdate(args []string) {
 				slog.Error("failed to parse update", "update", args[3], "error", err)
 				return
 			}
-			deliver(ls, sub, chartTick)
+			deliver(sub, chartTick)
 			sub.lastStateByItem[epic] = chartTick
 			return
 		}
@@ -739,7 +745,7 @@ func (ls *LightStreamerConnection) handleUpdate(args []string) {
 				slog.Error("failed to parse update", "update", args[3], "error", err)
 				return
 			}
-			deliver(ls, sub, chartCandle)
+			deliver(sub, chartCandle)
 			sub.lastStateByItem[epic] = chartCandle
 			return
 		}
@@ -762,11 +768,37 @@ func (ls *LightStreamerConnection) handleUpdate(args []string) {
 				slog.Error("failed to parse update", "update", args[3], "error", err)
 				return
 			}
-			deliver(ls, sub, tradeUpdate)
+			deliver(sub, tradeUpdate)
 			sub.lastStateByItem[accountID] = tradeUpdate
 			return
 		}
 	}
+}
+
+// lastPriceTime returns when epic last had a price. Lookups cost API allowance, so results and failures are cached.
+func (ls *LightStreamerConnection) lastPriceTime(epic string, now time.Time) (time.Time, error) {
+	cached, ok := ls.lastPriceTimes[epic]
+	if ok && now.Before(cached.expires) {
+		return cached.time, cached.err
+	}
+
+	ctx, cancel := context.WithTimeout(ls.ctx, 10*time.Second)
+	defer cancel()
+	entry := priceTimeLookup{expires: now.Add(time.Hour)}
+	resp, err := ls.ig.GetPrice(ctx, epic)
+	switch {
+	case err != nil:
+		entry.err = err
+	case len(resp.Prices) != 1 || resp.Prices[0].SnapshotTimeUTCParsed.IsZero():
+		entry.err = errors.New("no price available")
+	default:
+		entry.time = resp.Prices[0].SnapshotTimeUTCParsed
+	}
+	if entry.err != nil {
+		entry.expires = now.Add(5 * time.Minute)
+	}
+	ls.lastPriceTimes[epic] = entry
+	return entry.time, entry.err
 }
 
 func parseUpdate(ls *LightStreamerConnection, update string, itemIDField string, output reflect.Value) error {
@@ -796,7 +828,7 @@ func parseUpdate(ls *LightStreamerConnection, update string, itemIDField string,
 		case "":
 			// unchanged
 		case "#", "$":
-			// Null or empty. Numbers keep their last value, but an old trade event must not be delivered again.
+			// Null or empty. Prices keep their last value, a sudden 0 could trigger trades. But an old trade event must not be delivered again.
 			if target := output.Field(structFields[i+offset]); target.Kind() == reflect.Pointer {
 				target.SetZero()
 			}
@@ -878,6 +910,11 @@ func addSubscription[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *L
 	ls.mu.Lock()
 	defer ls.mu.Unlock()
 	*subs = append(*subs, sub)
+	limit := maxPendingUpdates
+	if _, ok := any(sub).(*subscription[TradeUpdate]); ok {
+		limit = 0
+	}
+	go forwardUpdates(sub, limit)
 	return sendSubscribeRequest(ls, sub)
 }
 
@@ -965,7 +1002,6 @@ func settlePending[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *Lig
 		switch {
 		case sub.unsubscribing:
 			removeSubscription(subs, sub)
-			close(sub.channel)
 			sub.reply(nil)
 		case !sub.established:
 			removeSubscription(subs, sub)
@@ -985,7 +1021,7 @@ func closeAll[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightStr
 	ls.mu.Lock()
 	defer ls.mu.Unlock()
 	for _, sub := range *subs {
-		close(sub.channel)
+		close(sub.stopped)
 	}
 	*subs = nil
 }
@@ -997,9 +1033,10 @@ func (sub *subscription[T]) reply(err error) {
 	}
 }
 
-// removeSubscription copies the list so that snapshots stay valid.
+// removeSubscription ends delivery to sub. It copies the list so that snapshots stay valid.
 func removeSubscription[T MarketTick | ChartTick | ChartCandle | TradeUpdate](subs *[]*subscription[T], sub *subscription[T]) {
 	*subs = slices.DeleteFunc(slices.Clone(*subs), func(s *subscription[T]) bool { return s == sub })
+	close(sub.stopped)
 }
 
 func snapshot[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightStreamerConnection, subs *[]*subscription[T]) []*subscription[T] {
@@ -1008,37 +1045,42 @@ func snapshot[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightStr
 	return *subs
 }
 
-// stopDelivery unblocks the read loop if it is waiting for this consumer.
-func stopDelivery[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightStreamerConnection, channel <-chan T) {
-	var subs any
-	switch any(channel).(type) {
-	case <-chan MarketTick:
-		subs = &ls.marketSubscriptions
-	case <-chan ChartTick:
-		subs = &ls.chartTickSubscriptions
-	case <-chan TradeUpdate:
-		subs = &ls.tradeSubscriptions
-	case <-chan ChartCandle:
-		subs = &ls.chartCandleSubscriptions
-	}
-	ls.mu.Lock()
-	defer ls.mu.Unlock()
-	for _, sub := range *subs.(*[]*subscription[T]) {
-		if sub.channel == channel {
-			select {
-			case <-sub.stopped:
-			default:
-				close(sub.stopped)
-			}
-		}
+func deliver[T MarketTick | ChartTick | ChartCandle | TradeUpdate](sub *subscription[T], update T) {
+	select {
+	case sub.queue <- update:
+	case <-sub.stopped:
 	}
 }
 
-func deliver[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightStreamerConnection, sub *subscription[T], update T) {
-	select {
-	case sub.channel <- update:
-	case <-sub.stopped:
-	case <-ls.ctx.Done():
+// forwardUpdates keeps a slow consumer from blocking the read loop and thereby all other subscriptions.
+// Prices drop the oldest update once limit is reached, a limit of 0 means nothing is dropped.
+func forwardUpdates[T MarketTick | ChartTick | ChartCandle | TradeUpdate](sub *subscription[T], limit int) {
+	defer close(sub.channel)
+	var pending []T
+	dropping := false
+	for {
+		var out chan T
+		var next T
+		if len(pending) > 0 {
+			out, next = sub.channel, pending[0]
+		} else {
+			dropping = false
+		}
+		select {
+		case update := <-sub.queue:
+			if limit > 0 && len(pending) >= limit {
+				if !dropping {
+					slog.Warn("consumer too slow, dropping oldest updates", "items", sub.items, "limit", limit)
+					dropping = true
+				}
+				pending = pending[1:]
+			}
+			pending = append(pending, update)
+		case out <- next:
+			pending = pending[1:]
+		case <-sub.stopped:
+			return
+		}
 	}
 }
 
@@ -1086,7 +1128,6 @@ func handleUnsubscribe[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls 
 	for _, sub := range *subs {
 		if sub.subscriptionId == subID {
 			removeSubscription(subs, sub)
-			close(sub.channel)
 			sub.reply(nil)
 			return
 		}
@@ -1144,6 +1185,9 @@ func (ls *LightStreamerConnection) UnsubscribeChartTicks(tickChan <-chan ChartTi
 	return unsubscribe(ls, tickChan)
 }
 
+// SubscribeMarkets streams prices from IG's MARKET subscription.
+//
+// Deprecated: IG announced that it switches MARKET off on 8 May 2026. SubscribeChartTicks also streams bid and ask prices.
 func (ls *LightStreamerConnection) SubscribeMarkets(ctx context.Context, bufferSize int, epics ...string) (<-chan MarketTick, error) {
 	if ls.ctx.Err() != nil {
 		return nil, fmt.Errorf("cannot subscribe using a closed lightstreamer connection")
@@ -1176,6 +1220,7 @@ func makeNewSubscription[T MarketTick | ChartTick | ChartCandle | TradeUpdate](i
 		items:           items,
 		errChan:         make(chan error, 1),
 		lastStateByItem: make(map[string]T),
+		queue:           make(chan T),
 		stopped:         make(chan struct{}),
 	}
 	return subReq
@@ -1205,7 +1250,6 @@ func subscribe[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightSt
 
 // cancelSubscription removes a subscription whose caller gave up before the server confirmed it.
 func cancelSubscription[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *LightStreamerConnection, subReq subscription[T]) {
-	close(subReq.stopped)
 	select {
 	case err := <-subReq.errChan:
 		if err == nil {
@@ -1219,7 +1263,6 @@ func unsubscribe[T MarketTick | ChartTick | ChartCandle | TradeUpdate](ls *Light
 	if ls.ctx.Err() != nil {
 		return fmt.Errorf("cannot unsubscribe using a closed lightstreamer connection")
 	}
-	stopDelivery(ls, tickChan)
 	unsubReq := unsubscription[T]{
 		channel: tickChan,
 		errChan: make(chan error, 1),

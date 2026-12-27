@@ -48,7 +48,7 @@ func main() {
 			os.Exit(1)
 		}
 
-		tickChan, err := lsConn.SubscribeMarkets(ctx, 100, conf.epics...)
+		tickChan, err := lsConn.SubscribeChartTicks(ctx, 100, conf.epics...)
 		if err != nil {
 			slog.Error("open stream failed", "error", err)
 		}

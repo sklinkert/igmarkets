@@ -11,6 +11,7 @@ const (
 	AUCTION
 	AUCTION_NO_EDIT
 	AUCTION_NO_SUSPENDED
+	SUSPENDED
 )
 
 func (m MarketState) Parse(s string) (ms MarketState) {
@@ -29,6 +30,8 @@ func (m MarketState) Parse(s string) (ms MarketState) {
 		ms = AUCTION_NO_EDIT
 	case "AUCTION_NO_SUSPENDED":
 		ms = AUCTION_NO_SUSPENDED
+	case "SUSPENDED":
+		ms = SUSPENDED
 	}
 	return
 }
