@@ -95,8 +95,8 @@ func main() {
                 Direction:      "BUY",
                 Size:           1.0,
                 Expiry:         "-",
-                StopDistance:   "10", // Pips
-                LimitDistance:  "5",  // Pips
+                StopDistance:   10, // Pips
+                LimitDistance:  5,  // Pips
                 GuaranteedStop: true,
                 ForceOpen:      true,
         }
@@ -148,20 +148,24 @@ More examples can be found [here](https://github.com/sklinkert/igmarkets/tree/ma
 ### LightStreamer API Subscription Example
 
 ```go
-    var ctx = context.Background()
-	for {
-		tickChan := make(chan igmarkets.LightStreamerTick)
-    err := igHandle.OpenLightStreamerSubscription(ctx, []string{"CS.D.BITCOIN.CFD.IP"}, tickChan)
-		if err != nil {
-      slog.Error("OpenLightStreamerSubscription() failed", "error", err)
-		}
+ctx := context.Background()
 
-		for tick := range tickChan {
-			slog.Info("tick received", "tick", tick)
-		}
+conn, err := ig.NewLightStreamerConnection(ctx) // reconnects on its own
+if err != nil {
+	slog.Error("connecting failed", "error", err)
+	return
+}
+defer conn.Close()
 
-		slog.Info("server closed stream, restarting")
-  }
+ticks, err := conn.SubscribeMarkets(ctx, 100, "CS.D.BITCOIN.CFD.IP")
+if err != nil {
+	slog.Error("subscribing failed", "error", err)
+	return
+}
+
+for tick := range ticks {
+	slog.Info("tick received", "tick", tick)
+}
 ```
 
 Output:
